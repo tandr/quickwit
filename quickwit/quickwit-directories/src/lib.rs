@@ -31,6 +31,7 @@ mod hot_directory;
 mod storage_directory;
 pub mod substring_blocks;
 pub mod suffix_block_index;
+pub mod term_bloom;
 mod union_directory;
 mod whole_file_read;
 

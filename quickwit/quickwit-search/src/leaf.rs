@@ -1080,7 +1080,17 @@ async fn leaf_search_single_split(
         .collect::<FuturesUnordered<_>>()
         .any(|entry| ready(matches!(entry, Some((_segment_id, hits)) if hits.is_empty())))
         .await;
-    let warmup_outcome = if cached_known_empty {
+    let warmup_outcome = if cached_known_empty
+        || crate::term_bloom::proves_no_matches(
+            &hot_directory,
+            &searcher,
+            query.as_ref(),
+            &warmup_info.required_terms,
+            ctx.doc_mapper.term_bloom_fields(),
+            &download_counters,
+        )
+        .await
+    {
         WarmupOutcome::NoMatches
     } else {
         // Record every required term proven absent during warmup, so any future query
@@ -3656,6 +3666,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wildcard_block_index_stalled_read_falls_back() -> anyhow::Result<()> {
+        use std::io;
+        use std::ops::Range;
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+
+        use quickwit_storage::OwnedBytes;
+        use tantivy::HasLen;
+        use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
+        use tantivy::directory::{FileHandle, WatchCallback, WatchHandle, WritePtr};
+
+        #[derive(Clone, Debug)]
+        struct StalledRead(Arc<AtomicBool>);
+
+        impl HasLen for StalledRead {
+            fn len(&self) -> usize {
+                20_000
+            }
+        }
+
+        #[async_trait]
+        impl FileHandle for StalledRead {
+            fn read_bytes(&self, _: Range<usize>) -> io::Result<OwnedBytes> {
+                panic!("wildcard indexes must read asynchronously")
+            }
+
+            async fn read_bytes_async(&self, _: Range<usize>) -> io::Result<OwnedBytes> {
+                self.0.store(true, Ordering::Relaxed);
+                std::future::pending().await
+            }
+        }
+
+        impl Directory for StalledRead {
+            fn get_file_handle(&self, _: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+                Ok(Arc::new(self.clone()))
+            }
+            fn exists(&self, _: &Path) -> Result<bool, OpenReadError> {
+                Ok(true)
+            }
+            fn delete(&self, _: &Path) -> Result<(), DeleteError> {
+                unreachable!()
+            }
+            fn open_write(&self, _: &Path) -> Result<WritePtr, OpenWriteError> {
+                unreachable!()
+            }
+            fn atomic_read(&self, _: &Path) -> Result<Vec<u8>, OpenReadError> {
+                unreachable!()
+            }
+            fn atomic_write(&self, _: &Path, _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+            fn sync_directory(&self) -> io::Result<()> {
+                unreachable!()
+            }
+            fn watch(&self, _: WatchCallback) -> tantivy::Result<WatchHandle> {
+                unreachable!()
+            }
+        }
+
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("body", tantivy::schema::TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000)?;
+        writer.add_document(tantivy::doc!(field => "present"))?;
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let segment = searcher.segment_reader(0);
+        let inverted = segment.inverted_index(field)?;
+        for literal in [
+            LiteralWildcard::Suffix("ent".into()),
+            LiteralWildcard::Infix("res".into()),
+        ] {
+            let directory = StalledRead(Arc::default());
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                wildcard_block_candidates(
+                    Some(&directory),
+                    segment,
+                    field,
+                    Some(&literal),
+                    &[],
+                    inverted.terms(),
+                ),
+            )
+            .await?;
+            assert_eq!(result, None);
+            assert!(directory.0.load(Ordering::Relaxed));
+            assert_eq!(start.elapsed(), Duration::from_secs(1));
+        }
+        Ok(())
     }
 
     #[tokio::test]

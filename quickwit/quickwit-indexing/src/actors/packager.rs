@@ -46,6 +46,7 @@ const MAX_VALUES_PER_TAG_FIELD: usize = if cfg!(any(test, feature = "testsuite")
 };
 
 use crate::actors::Uploader;
+use crate::actors::term_bloom::write_term_blooms;
 use crate::models::{
     EmptySplit, IndexedSplit, IndexedSplitBatch, PackagedSplit, PackagedSplitBatch, SplitStats,
 };
@@ -70,6 +71,7 @@ pub struct Packager {
     tag_field_names: BTreeSet<String>,
     suffix_block_fields: BTreeSet<String>,
     substring_block_fields: BTreeSet<String>,
+    term_bloom_fields: BTreeSet<String>,
 }
 
 impl Packager {
@@ -84,6 +86,7 @@ impl Packager {
             tag_field_names,
             suffix_block_fields: BTreeSet::new(),
             substring_block_fields: BTreeSet::new(),
+            term_bloom_fields: BTreeSet::new(),
         }
     }
 
@@ -91,6 +94,7 @@ impl Packager {
     pub fn with_doc_mapper(mut self, doc_mapper: &DocMapper) -> Self {
         self.suffix_block_fields = doc_mapper.suffix_block_fields();
         self.substring_block_fields = doc_mapper.substring_block_fields();
+        self.term_bloom_fields = doc_mapper.term_bloom_fields().clone();
         self
     }
 
@@ -263,6 +267,14 @@ fn build_auxiliary_files(
                 substring_blocks::write_substring_blocks(segment, field, scratch_path),
                 "substring",
             );
+        }
+    }
+    if !packager.term_bloom_fields.is_empty() {
+        let _guard = ctx.protect_zone();
+        match write_term_blooms(segment, &packager.term_bloom_fields, scratch_path) {
+            Ok(Some(path)) => paths.push(path),
+            Ok(None) => (),
+            Err(error) => warn!(%error, "skipping exact-term Bloom filters"),
         }
     }
     paths
@@ -647,12 +659,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_packager_bundles_term_block_indexes() -> anyhow::Result<()> {
+    async fn test_packager_bundles_term_block_indexes_and_bloom() -> anyhow::Result<()> {
+        use quickwit_directories::term_bloom::{TERM_BLOOM_FILE, TermBloomReader};
         use quickwit_directories::{HotDirectory, substring_blocks, suffix_block_index};
         use tantivy::Directory;
         use tantivy::directory::OwnedBytes;
 
         let mapper: DocMapper = serde_json::from_value(serde_json::json!({
+            "term_bloom_fields": ["tag_str"],
             "field_mappings": [{"name": "tag_str", "type": "array<text>",
                                 "tokenizer": "raw", "suffix_block_index": true, "substring_block_index": true}]
         }))?;
@@ -690,6 +704,13 @@ mod tests {
         )?;
         let dictionary = segment.inverted_index(field)?;
         let dictionary = dictionary.terms();
+        let bloom_path = Path::new(TERM_BLOOM_FILE);
+        assert!(split.split_files.contains(&root.join(bloom_path)));
+        let bloom = TermBloomReader::open(directory.open_read(bloom_path)?, segment.segment_id())
+            .await
+            .expect("packaged term Bloom header should be readable through the hot directory");
+        assert!(!bloom.proves_absence(field, b"value").await);
+        assert!(bloom.proves_absence(field, b"nonexistent").await);
         let file = directory.open_read(&path)?;
         assert_eq!(
             suffix_block_index::candidate_blocks(
