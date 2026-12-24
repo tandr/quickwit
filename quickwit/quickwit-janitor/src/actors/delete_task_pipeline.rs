@@ -189,7 +189,8 @@ impl DeleteTaskPipeline {
         let doc_mapper =
             build_doc_mapper(&index_config.doc_mapping, &index_config.search_settings)?;
         let tag_field_names = doc_mapper.tag_field_names();
-        let packager = Packager::new("MergePackager", tag_field_names, uploader_mailbox);
+        let packager = Packager::new("MergePackager", tag_field_names, uploader_mailbox)
+            .with_doc_mapper(&doc_mapper);
         let (packager_mailbox, packager_supervisor_handler) = ctx.spawn_actor().supervise(packager);
         let pipeline_id = MergePipelineId {
             node_id: NodeId::from_str("unknown"),

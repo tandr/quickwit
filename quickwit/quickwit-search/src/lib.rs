@@ -44,6 +44,7 @@ pub(crate) mod top_k_collector;
 mod metrics;
 mod search_permit_provider;
 mod split_warmup_memory;
+mod suffix_block_index;
 mod warmup_memory;
 
 #[cfg(test)]

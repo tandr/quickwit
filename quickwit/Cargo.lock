@@ -7645,6 +7645,7 @@ version = "0.9.3"
 dependencies = [
  "anyhow",
  "async-trait",
+ "crc32fast",
  "futures",
  "postcard",
  "quickwit-common",
@@ -7765,6 +7766,7 @@ dependencies = [
  "smallvec",
  "sqlx",
  "tantivy",
+ "tantivy-sstable",
  "tempfile",
  "thiserror 2.0.21",
  "time",

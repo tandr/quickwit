@@ -316,7 +316,8 @@ impl CompactionPipeline {
         // Packager
         let tag_field_names = self.doc_mapper.tag_field_names();
         let merge_packager =
-            Packager::new("MergePackager", tag_field_names, merge_uploader_mailbox);
+            Packager::new("MergePackager", tag_field_names, merge_uploader_mailbox)
+                .with_doc_mapper(&self.doc_mapper);
         let (merge_packager_mailbox, merge_packager_handle) = spawn_ctx
             .spawn_builder()
             .set_kill_switch(self.kill_switch.child())

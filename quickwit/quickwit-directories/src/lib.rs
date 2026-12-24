@@ -29,6 +29,7 @@ mod caching_directory;
 mod debug_proxy_directory;
 mod hot_directory;
 mod storage_directory;
+pub mod suffix_block_index;
 mod union_directory;
 mod whole_file_read;
 
@@ -37,7 +38,7 @@ pub use self::caching_directory::{
     CachingDirectory, MemoryReservation, MemoryReserver, OutOfMemoryError,
 };
 pub use self::debug_proxy_directory::{DebugProxyDirectory, ReadOperation};
-pub use self::hot_directory::{HotDirectory, write_hotcache};
+pub use self::hot_directory::{HotDirectory, write_hotcache, write_hotcache_with_extra_files};
 pub use self::storage_directory::StorageDirectory;
 pub use self::union_directory::UnionDirectory;
 

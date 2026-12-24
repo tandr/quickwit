@@ -693,6 +693,22 @@ impl DocMapper {
         self.tag_field_names.clone()
     }
 
+    /// Physical text field names configured to build suffix block indexes.
+    pub fn suffix_block_fields(&self) -> BTreeSet<String> {
+        self.schema
+            .fields()
+            .filter_map(|(_, entry)| {
+                let name = entry.name();
+                match self.field_mappings.find_field_mapping_type(name) {
+                    Some(FieldMappingType::Text(options, _)) if options.suffix_block_index => {
+                        Some(name.to_owned())
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// Returns the maximum number of partitions.
     pub fn max_num_partitions(&self) -> NonZeroU32 {
         self.max_num_partitions
