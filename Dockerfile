@@ -36,13 +36,13 @@ RUN apt-get -y update \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
+WORKDIR /quickwit
+COPY quickwit/rust-toolchain.toml ./
+RUN rustup toolchain install
+
 COPY quickwit /quickwit
 COPY config/quickwit.yaml /quickwit/config/quickwit.yaml
 COPY --from=ui-builder /quickwit/quickwit-ui/build /quickwit/quickwit-ui/build
-
-WORKDIR /quickwit
-
-RUN rustup toolchain install
 
 RUN echo "Building workspace with feature(s) '$CARGO_FEATURES' and profile '$CARGO_PROFILE'" \
     && RUSTFLAGS="--cfg tokio_unstable" \
@@ -76,6 +76,7 @@ COPY --from=bin-builder /quickwit/config/quickwit.yaml /quickwit/config/quickwit
 ENV QW_CONFIG=/quickwit/config/quickwit.yaml
 ENV QW_DATA_DIR=/quickwit/qwdata
 ENV QW_LISTEN_ADDRESS=0.0.0.0
+ENV QW_DISABLE_TELEMETRY=1
 
 RUN quickwit --version
 
