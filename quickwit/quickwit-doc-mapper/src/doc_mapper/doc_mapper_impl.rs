@@ -29,7 +29,7 @@ use tantivy::query::Query;
 use tantivy::schema::{Field, FieldType, INDEXED, OwnedValue as TantivyValue, STORED, Schema};
 
 use super::DocMapperBuilder;
-use super::field_mapping_entry::RAW_TOKENIZER_NAME;
+use super::field_mapping_entry::{QuickwitTextOptions, RAW_TOKENIZER_NAME};
 use super::field_presence::populate_field_presence;
 use super::tantivy_val_to_json::tantivy_value_to_json;
 use crate::doc_mapper::mapping_tree::{
@@ -695,12 +695,24 @@ impl DocMapper {
 
     /// Physical text field names configured to build suffix block indexes.
     pub fn suffix_block_fields(&self) -> BTreeSet<String> {
+        self.block_index_fields(|options| options.suffix_block_index)
+    }
+
+    /// Physical text field names configured to build substring block indexes.
+    pub fn substring_block_fields(&self) -> BTreeSet<String> {
+        self.block_index_fields(|options| options.substring_block_index)
+    }
+
+    fn block_index_fields(
+        &self,
+        enabled: impl Fn(&QuickwitTextOptions) -> bool,
+    ) -> BTreeSet<String> {
         self.schema
             .fields()
             .filter_map(|(_, entry)| {
                 let name = entry.name();
                 match self.field_mappings.find_field_mapping_type(name) {
-                    Some(FieldMappingType::Text(options, _)) if options.suffix_block_index => {
+                    Some(FieldMappingType::Text(options, _)) if enabled(&options) => {
                         Some(name.to_owned())
                     }
                     _ => None,

@@ -136,6 +136,7 @@ fast:
 | `record`    | Describes the amount of information indexed, choices between `basic`, `freq` and `position` | `basic` |
 | `fieldnorms` | Whether to store fieldnorms for the field. Fieldnorms are required to calculate the BM25 Score of the document. | `false` |
 | `suffix_block_index` | Build a suffix block index for unscored literal wildcard searches such as `*example`. Applies to indexed `text` and `array<text>` fields. | `false` |
+| `substring_block_index` | Build a substring block index for unscored literal wildcard searches such as `*example*`. Applies to indexed `text` and `array<text>` fields. | `false` |
 | `output_format` | Optional [printf-style format](#printf-style-output-formats) for text returned in search results. | unchanged text |
 | `fast`     | Whether value is stored in a fast field. The fast field will contain the term ids and the dictionary. The default behaviour for `true` is to store the original text unchanged. The normalizers on the fast field is separately configured. It can be configured via `normalizer: lowercase`. ([See normalizers](#description-of-available-normalizers)) for a list of available normalizers. The codec of the fast field can be configured via `codec: plain` ([See fast field codecs](#description-of-available-fast-field-codecs)). | `false` |
 

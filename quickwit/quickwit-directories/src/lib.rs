@@ -29,6 +29,7 @@ mod caching_directory;
 mod debug_proxy_directory;
 mod hot_directory;
 mod storage_directory;
+pub mod substring_blocks;
 pub mod suffix_block_index;
 mod union_directory;
 mod whole_file_read;

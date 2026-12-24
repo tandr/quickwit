@@ -34,6 +34,7 @@ use tantivy::{IndexMeta, InvertedIndexReader, ReloadPolicy, SegmentReader};
 use tokio::runtime::Handle;
 use tracing::{debug, info, instrument, warn};
 
+mod substring_blocks;
 mod suffix_blocks;
 mod term_blocks;
 
@@ -68,6 +69,7 @@ pub struct Packager {
     /// splits being merged or deleted may come from an older doc mapping.
     tag_field_names: BTreeSet<String>,
     suffix_block_fields: BTreeSet<String>,
+    substring_block_fields: BTreeSet<String>,
 }
 
 impl Packager {
@@ -81,12 +83,14 @@ impl Packager {
             uploader_mailbox,
             tag_field_names,
             suffix_block_fields: BTreeSet::new(),
+            substring_block_fields: BTreeSet::new(),
         }
     }
 
     /// Applies the currently configured per-field auxiliary indexes to future splits.
     pub fn with_doc_mapper(mut self, doc_mapper: &DocMapper) -> Self {
         self.suffix_block_fields = doc_mapper.suffix_block_fields();
+        self.substring_block_fields = doc_mapper.substring_block_fields();
         self
     }
 
@@ -231,7 +235,10 @@ fn build_auxiliary_files(
     ctx: &ActorContext<Packager>,
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for name in &packager.suffix_block_fields {
+    for name in packager
+        .suffix_block_fields
+        .union(&packager.substring_block_fields)
+    {
         let Ok(field) = segment.schema().get_field(name) else {
             continue;
         };
@@ -240,12 +247,22 @@ fn build_auxiliary_files(
             continue;
         }
         let _guard = ctx.protect_zone();
-        match suffix_blocks::write_suffix_blocks(segment, field, scratch_path) {
+        let mut collect = |result: anyhow::Result<Option<PathBuf>>, kind| match result {
             Ok(Some(path)) => paths.push(path),
             Ok(None) => (),
-            Err(error) => {
-                warn!(field = %name, %error, "skipping suffix block index");
-            }
+            Err(error) => warn!(field = %name, kind, %error, "skipping term block index"),
+        };
+        if packager.suffix_block_fields.contains(name) {
+            collect(
+                suffix_blocks::write_suffix_blocks(segment, field, scratch_path),
+                "suffix",
+            );
+        }
+        if packager.substring_block_fields.contains(name) {
+            collect(
+                substring_blocks::write_substring_blocks(segment, field, scratch_path),
+                "substring",
+            );
         }
     }
     paths
@@ -630,20 +647,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_packager_bundles_suffix_block_index() -> anyhow::Result<()> {
-        use quickwit_directories::{HotDirectory, suffix_block_index};
+    async fn test_packager_bundles_term_block_indexes() -> anyhow::Result<()> {
+        use quickwit_directories::{HotDirectory, substring_blocks, suffix_block_index};
         use tantivy::Directory;
         use tantivy::directory::OwnedBytes;
 
         let mapper: DocMapper = serde_json::from_value(serde_json::json!({
             "field_mappings": [{"name": "tag_str", "type": "array<text>",
-                                "tokenizer": "raw", "suffix_block_index": true}]
+                                "tokenizer": "raw", "suffix_block_index": true, "substring_block_index": true}]
         }))?;
         let indexed_split = make_indexed_split_for_test(&[DateTime::from_timestamp_secs(1)])?;
         let searcher = indexed_split.index.reader()?.searcher();
         let segment = searcher.segment_reader(0);
         let field = searcher.schema().get_field("tag_str")?;
         let path = suffix_block_index::file_path(segment, field);
+        let substring_path = substring_blocks::component_path(segment.segment_id(), field);
         let universe = Universe::with_accelerated_time();
         let (mailbox, inbox) = universe.create_test_mailbox();
         let packager =
@@ -665,6 +683,7 @@ mod tests {
         let split = &batch.splits[0];
         let root = split.split_scratch_directory.path();
         assert!(split.split_files.contains(&root.join(&path)));
+        assert!(split.split_files.contains(&root.join(&substring_path)));
         let directory = HotDirectory::open(
             MmapDirectory::open(root)?,
             OwnedBytes::new(split.hotcache_bytes.clone()),
@@ -680,6 +699,18 @@ mod tests {
                 dictionary.num_blocks()
             )
             .await?,
+            Some(vec![0])
+        );
+        let substring_file = directory.open_read(&substring_path)?;
+        assert_eq!(
+            substring_blocks::candidate_blocks(
+                &substring_file,
+                field,
+                dictionary.num_blocks(),
+                dictionary.num_terms() as u64,
+                b"alu",
+            )
+            .await,
             Some(vec![0])
         );
         Ok(())

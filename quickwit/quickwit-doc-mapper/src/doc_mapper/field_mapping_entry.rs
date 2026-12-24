@@ -492,6 +492,9 @@ pub struct QuickwitTextOptions {
     /// Whether to build a block index for literal suffix searches on this text field.
     #[serde(default, skip_serializing_if = "is_false")]
     pub suffix_block_index: bool,
+    /// Whether to build a block index for literal substring searches on this text field.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub substring_block_index: bool,
     #[serde(default = "true_fn")]
     pub stored: bool,
     #[serde(default)]
@@ -631,6 +634,7 @@ impl Default for QuickwitTextOptions {
             description: None,
             indexing_options: Some(TextIndexingOptions::default()),
             suffix_block_index: false,
+            substring_block_index: false,
             stored: true,
             fast: FastFieldOptions::default(),
             output_format: None,

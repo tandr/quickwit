@@ -19,7 +19,6 @@ use tantivy::termdict::TermDictionary;
 use tantivy::{Directory, SegmentReader};
 
 // The wildcard warmup calls this when it has a normalized literal suffix.
-#[allow(dead_code)]
 pub(crate) async fn candidate_blocks(
     directory: &dyn Directory,
     segment: &SegmentReader,

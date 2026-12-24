@@ -1285,6 +1285,10 @@ fn build_mapping_from_field_type<'a>(
                 !options.suffix_block_index || options.indexing_options.is_some(),
                 "suffix_block_index requires indexed text on field `{field_name}`"
             );
+            anyhow::ensure!(
+                !options.substring_block_index || options.indexing_options.is_some(),
+                "substring_block_index requires indexed text on field `{field_name}`"
+            );
             if let Some(output_format) = &options.output_format {
                 output_format
                     .validate_for(Type::Str)
