@@ -14,14 +14,16 @@
 
 use std::io::{self, Seek, Write};
 
-use tantivy_common::VInt;
+use tantivy_common::serialize_vint_u32;
+use tempfile::{SpooledTempFile, spooled_tempfile};
 
 use super::{
-    EndingKey, HEADER_LEN, MAGIC, MAX_FILE_BYTES, MAX_TABLE_BYTES, PAGE_INDEX_BYTES, VERSION,
-    invalid,
+    ENDING_KEY_BYTES, EndingKey, HEADER_LEN, MAGIC, PAGE_BYTES, PAGE_INDEX_BYTES, VERSION,
+    checked_crc, invalid,
 };
 
-const TARGET_PAGE_BYTES: usize = 64 * 1024;
+const ENTRY_HEADER_BYTES: usize = 5;
+const PAGE_TABLE_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Writes a new suffix block index with the supplied dictionary counts.
 /// Entries must arrive in ascending key/block order. Repeated entries are ignored.
@@ -36,8 +38,9 @@ pub fn write_index(
         output,
         offset: HEADER_LEN,
         first: None,
-        page: Vec::with_capacity(TARGET_PAGE_BYTES),
-        directory: Vec::new(),
+        page: Vec::with_capacity(PAGE_BYTES),
+        directory: spooled_tempfile(PAGE_TABLE_BUFFER_BYTES),
+        page_count: 0,
     };
     let mut previous: Option<(EndingKey, u32)> = None;
     let mut list = Vec::new();
@@ -60,7 +63,17 @@ pub fn write_index(
             }
             None => id,
         };
-        VInt(u64::from(delta)).serialize_into_vec(&mut list);
+        let mut encoded = [0; 8];
+        let bytes = serialize_vint_u32(delta, &mut encoded);
+        if ENTRY_HEADER_BYTES + key.as_bytes().len() + list.len() + bytes.len() > PAGE_BYTES {
+            // Continue a long block list in the next page, with a new absolute first ID.
+            writer.push(key, &list)?;
+            writer.flush_page()?;
+            list.clear();
+            list.extend_from_slice(serialize_vint_u32(id, &mut encoded));
+        } else {
+            list.extend_from_slice(bytes);
+        }
         previous = Some((key, id));
     }
     if let Some((key, _)) = previous {
@@ -74,13 +87,14 @@ struct PageWriter<W> {
     offset: usize,
     first: Option<EndingKey>,
     page: Vec<u8>,
-    directory: Vec<u8>,
+    directory: SpooledTempFile,
+    page_count: usize,
 }
 
 impl<W: Write + Seek> PageWriter<W> {
     fn push(&mut self, key: EndingKey, list: &[u8]) -> io::Result<()> {
         if !self.page.is_empty()
-            && self.page.len() + 5 + key.as_bytes().len() + list.len() > TARGET_PAGE_BYTES
+            && self.page.len() + ENTRY_HEADER_BYTES + key.as_bytes().len() + list.len() > PAGE_BYTES
         {
             self.flush_page()?;
         }
@@ -97,37 +111,40 @@ impl<W: Write + Seek> PageWriter<W> {
         let Some(key) = self.first.take() else {
             return Ok(());
         };
-        if self.directory.len() + PAGE_INDEX_BYTES > MAX_TABLE_BYTES
-            || self.offset + self.page.len() > MAX_FILE_BYTES
-        {
-            return Err(io::Error::other("suffix block index exceeds size limit"));
-        }
-        self.directory.push(key.len);
-        self.directory.extend_from_slice(&key.bytes);
-        self.directory
-            .extend_from_slice(&(self.offset as u32).to_le_bytes());
-        self.directory
-            .extend_from_slice(&crc32fast::hash(&self.page).to_le_bytes());
+        let mut row = [0; PAGE_INDEX_BYTES];
+        row[0] = key.len;
+        row[1..=ENDING_KEY_BYTES].copy_from_slice(&key.bytes);
+        row[17..25].copy_from_slice(&(self.offset as u64).to_le_bytes());
+        row[25..29].copy_from_slice(&(self.page.len() as u32).to_le_bytes());
+        row[29..33].copy_from_slice(&crc32fast::hash(&self.page).to_le_bytes());
+        let row_crc = checked_crc(&row[..33], self.page_count as u64);
+        row[33..37].copy_from_slice(&row_crc.to_le_bytes());
+        self.directory.write_all(&row)?;
         self.output.write_all(&self.page)?;
-        self.offset += self.page.len();
+        self.offset = self
+            .offset
+            .checked_add(self.page.len())
+            .ok_or_else(invalid)?;
+        self.page_count = self.page_count.checked_add(1).ok_or_else(invalid)?;
         self.page.clear();
         Ok(())
     }
 
     fn finish(mut self, term_count: usize, block_count: u32) -> io::Result<()> {
         self.flush_page()?;
-        if self.offset + self.directory.len() > MAX_FILE_BYTES {
-            return Err(io::Error::other("suffix block index exceeds size limit"));
-        }
-        self.output.write_all(&self.directory)?;
+        self.directory.rewind()?;
+        io::copy(&mut self.directory, &mut self.output)?;
         self.output.rewind()?;
-        self.output.write_all(MAGIC)?;
-        self.output.write_all(&VERSION.to_le_bytes())?;
-        self.output.write_all(&block_count.to_le_bytes())?;
-        self.output.write_all(&(self.offset as u32).to_le_bytes())?;
-        self.output.write_all(&(term_count as u64).to_le_bytes())?;
-        self.output
-            .write_all(&crc32fast::hash(&self.directory).to_le_bytes())?;
+        let mut header = [0; HEADER_LEN];
+        header[..4].copy_from_slice(MAGIC);
+        header[4..8].copy_from_slice(&VERSION.to_le_bytes());
+        header[8..12].copy_from_slice(&block_count.to_le_bytes());
+        header[12..20].copy_from_slice(&(self.offset as u64).to_le_bytes());
+        header[20..28].copy_from_slice(&(term_count as u64).to_le_bytes());
+        header[28..36].copy_from_slice(&(self.page_count as u64).to_le_bytes());
+        let header_crc = crc32fast::hash(&header[..36]);
+        header[36..].copy_from_slice(&header_crc.to_le_bytes());
+        self.output.write_all(&header)?;
         self.output.flush()
     }
 }

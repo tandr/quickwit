@@ -99,6 +99,13 @@ tokio-console = [
   "dep:console-subscriber",
   "quickwit-common/named_tasks",
 ]
+search-release = [
+  "jemalloc",
+  "openssl-support",
+  "pprof",
+  "quickwit-indexing/vrl",
+  "quickwit-metastore/postgres",
+]
 release-feature-set = [
   "jemalloc",
   "openssl-support",

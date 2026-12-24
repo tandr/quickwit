@@ -1404,6 +1404,7 @@ fn build_mapping_from_field_type<'a>(
             Ok((MappingTree::Leaf(mapping_leaf), Vec::new()))
         }
         FieldMappingType::Json(options, cardinality) => {
+            options.validate_block_indexes(&field_name)?;
             let json_options = JsonObjectOptions::from(options.clone());
             let field = schema_builder.add_json_field(&field_name, json_options);
             let mapping_leaf = MappingLeaf {

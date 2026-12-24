@@ -247,7 +247,12 @@ fn build_auxiliary_files(
             continue;
         };
         let entry = segment.schema().get_field_entry(field);
-        if !entry.is_indexed() || !matches!(entry.field_type(), FieldType::Str(_)) {
+        if !entry.is_indexed()
+            || !matches!(
+                entry.field_type(),
+                FieldType::Str(_) | FieldType::JsonObject(_)
+            )
+        {
             continue;
         }
         let _guard = ctx.protect_zone();
@@ -660,7 +665,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_packager_bundles_term_block_indexes_and_bloom() -> anyhow::Result<()> {
-        use quickwit_directories::term_bloom::{TERM_BLOOM_FILE, TermBloomReader};
+        use quickwit_directories::term_bloom::{TermBloomReader, term_bloom_path};
         use quickwit_directories::{HotDirectory, substring_blocks, suffix_block_index};
         use tantivy::Directory;
         use tantivy::directory::OwnedBytes;
@@ -704,11 +709,15 @@ mod tests {
         )?;
         let dictionary = segment.inverted_index(field)?;
         let dictionary = dictionary.terms();
-        let bloom_path = Path::new(TERM_BLOOM_FILE);
-        assert!(split.split_files.contains(&root.join(bloom_path)));
-        let bloom = TermBloomReader::open(directory.open_read(bloom_path)?, segment.segment_id())
-            .await
-            .expect("packaged term Bloom header should be readable through the hot directory");
+        let bloom_path = term_bloom_path(segment.segment_id());
+        assert!(split.split_files.contains(&root.join(&bloom_path)));
+        let mut bloom = TermBloomReader::open(
+            directory.open_read(&bloom_path)?,
+            segment.segment_id(),
+            segment.schema().num_fields(),
+        )
+        .await
+        .expect("packaged term Bloom header should be readable through the hot directory");
         assert!(!bloom.proves_absence(field, b"value").await);
         assert!(bloom.proves_absence(field, b"nonexistent").await);
         let file = directory.open_read(&path)?;

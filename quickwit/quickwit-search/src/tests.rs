@@ -1350,6 +1350,94 @@ async fn test_leaf_search_fails_when_split_exceeds_max_num_storage_requests() {
 }
 
 #[tokio::test]
+async fn test_wildcard_block_index_leaves_required_read_allowance() -> anyhow::Result<()> {
+    use quickwit_storage::{BundleFileRanges, RamStorageBuilder, strip_split_footer_trailer};
+    use tantivy::directory::FileSlice;
+
+    const INDEX: &str = "wildcard-block-read-budget";
+    let mapping = r#"
+        field_mappings:
+          - name: body
+            type: text
+            suffix_block_index: true
+            substring_block_index: true
+    "#;
+    let sandbox = TestSandbox::create(INDEX, mapping, "{}", &["body"]).await?;
+    sandbox
+        .add_documents(vec![
+            json!({"body": "present"}),
+            json!({"body": "unrelated"}),
+        ])
+        .await?;
+    let splits = sandbox
+        .metastore()
+        .list_splits(ListSplitsRequest::try_from_index_uid(sandbox.index_uid())?)
+        .await?
+        .collect_splits()
+        .await?;
+    let [split] = splits.as_slice() else {
+        panic!("expected one split");
+    };
+    let offsets = extract_split_and_footer_offsets(&split.split_metadata);
+    let name = format!("{}.split", offsets.split_id);
+    let mut bytes = sandbox.storage().get_all(name.as_ref()).await?.to_vec();
+    let split_file = strip_split_footer_trailer(FileSlice::from(bytes.clone()))?;
+    let (bundle_and_hotcache, length) = split_file.split_from_end(4);
+    let hotcache_length = u32::from_le_bytes(length.read_bytes()?.as_ref().try_into()?);
+    let bundle = BundleFileRanges::open(
+        bundle_and_hotcache
+            .slice_to(tantivy::HasLen::len(&bundle_and_hotcache) - hotcache_length as usize),
+    )?;
+    // Invalid helper headers force ordinary term and postings reads after one optional GET.
+    let mut helper_count = 0;
+    for (path, range) in bundle.files {
+        let path = path.to_string_lossy();
+        if path.contains(".suffix-blocks-") || path.contains(".substring-blocks-") {
+            bytes[range.start as usize..range.end as usize].fill(0);
+            helper_count += 1;
+        }
+    }
+    assert_eq!(helper_count, 2);
+
+    for text in ["*ent", "*res*"] {
+        let search = |limit| {
+            let mut context = SearcherContext::new_without_invoker(SearcherConfig::default(), None);
+            context.split_search_max_num_storage_requests = limit;
+            context.storage_cache_opt = None;
+            context.split_cache_opt = None;
+            let request = SearchRequest {
+                index_id_patterns: vec![INDEX.to_string()],
+                query_ast: qast_json_helper(text, &["body"]),
+                max_hits: 2,
+                ..Default::default()
+            };
+            single_doc_mapping_leaf_search(
+                Arc::new(context),
+                Arc::new(request),
+                Arc::new(RamStorageBuilder::default().put(&name, &bytes).build()),
+                vec![offsets.clone()],
+                sandbox.doc_mapper(),
+            )
+        };
+        let stats = |response: LeafSearchResponse| {
+            assert!(response.failed_splits.is_empty(), "{response:?}");
+            assert_eq!(response.num_hits, 1, "{text}");
+            response
+                .resource_stats
+                .unwrap()
+                .split_resources_sum
+                .unwrap()
+        };
+        let loose = stats(search(u64::MAX).await?);
+        assert!(loose.download_num_requests > 2);
+        let tight = stats(search(loose.download_num_requests - 1).await?);
+        assert_eq!(tight.download_num_requests, loose.download_num_requests);
+    }
+    sandbox.assert_quit().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_leaf_search_succeeds_within_split_max_allocation() {
     // With the default per-split limit (100GB / 4), the same search succeeds.
     let leaf_search_response = phrase_query_leaf_search_with_config(

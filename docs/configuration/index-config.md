@@ -92,14 +92,14 @@ The doc mapping defines how a document and the fields it contains are stored and
 | `mode`        | Defines how quickwit should handle document fields that are not present in the `field_mappings`. In particular, the "dynamic" mode makes it possible to use quickwit in a schemaless manner. (See [mode](#mode)) | `dynamic`
 | `dynamic_mapping` | This parameter is only allowed when `mode` is set to `dynamic`. It then defines whether dynamically mapped fields should be indexed, stored, etc.  | (See [mode](#mode))
 | `tag_fields` | Collection of fields* explicitly defined in `field_mappings` whose values will be stored as part of the `tags` metadata. Allowed types are: `text` (with raw tokenizer), `i64` and `u64`. [Learn more about tags](../overview/concepts/querying.md#tag-pruning). | `[]` |
-| `term_bloom_fields` | Up to 16 explicitly mapped, indexed `text` or `array<text>` fields whose exact terms can prune split searches. | `[]` |
+| `term_bloom_fields` | Indexed text and JSON fields whose exact string terms can prune split searches. Include `_dynamic` to opt in to dynamic JSON. | `[]` |
 | `store_source` | Whether or not the original JSON document is stored or not in the index.   | `false` |
 | `timestamp_field`      | Timestamp field* used for sharding documents in splits. The field has to be of type `datetime`. [Learn more about time sharding](./../overview/architecture.md).  | `None` |
 | `partition_key`   |  If set, quickwit will route documents into different splits depending on the field name declared as the `partition_key`. | `null` |
 | `max_num_partitions`  | Limits the number of splits created through partitioning. (See [Partitioning](../overview/concepts/querying.md#partitioning))  |    `200` |
 | `index_field_presence` | `exists` queries are enabled automatically for fast fields. To enable it for all other fields set this parameter to `true`. Enabling it can have a significant CPU-cost on indexing.  |  false |
 
-A new single-segment split can store an optional filter for each configured field, at about 12 bits per distinct term plus framing and page checksums. The builder omits filters above 256 MiB per field or 512 MiB of filter data per split. Search can use the filters for mandatory exact terms and simple exact-term alternatives when every alternative is covered. It uses the regular search path for filters it cannot use, including splits with embedded deletes. Changing this option does not add filters to existing splits.
+New splits can store optional per-segment filters for configured `text`, `array<text>`, `json`, and `array<json>` fields. Each filter uses about 12 bits per distinct dictionary term plus framing and page checksums. JSON string probes include the indexed path, including paths under `_dynamic`. Search can prune a split when it proves absence on every segment. It supports mandatory exact terms and simple exact-term alternatives when every alternative is covered. Deleted documents can leave dictionary terms that reduce pruning. Missing or unreadable filters, unsupported queries, and probes that run out of time fall back to ordinary search. Changing this option does not add filters to existing splits.
 
 *: tags fields and timestamp field are expressed as a path from the root of the JSON object to the given field. If a field name contains a `.` character, it needs to be escaped with a `\` character.
 
@@ -495,9 +495,17 @@ Stored primitive types are inferred from the JSON value types using the followin
 | `fast`     | Whether value is stored in a fast field. The default behaviour for text in the JSON is to store the text unchanged. A normalizer can be configured via `normalizer: lowercase`. ([See normalizers](#description-of-available-normalizers)) for a list of available normalizers. | `false` |
 | `tokenizer` | **Only affects strings in the json object**. Name of the `Tokenizer`, choices between `raw`, `default`, `en_stem` and `chinese_compatible` | `raw` |
 | `record`    | **Only affects strings in the json object**. Describes the amount of information indexed, choices between `basic`, `freq` and `position` | `basic` |
+| `suffix_block_index` | Build a block index for unscored literal suffix wildcards such as `metadata.label:*example`. Requires an indexed JSON field. | `false` |
+| `substring_block_index` | Build a block index for unscored literal substring wildcards such as `metadata.label:*example*`. Requires an indexed JSON field. | `false` |
 | `expand_dots`    | If true, json keys containing a `.` should be expanded. For instance, if `expand_dots` is set to true, `{"k8s.node.id": "node-2"}` will be indexed as if it was `{"k8s": {"node": {"id": "node2"}}}`. The benefit is that escaping the `.` will not be required at query time. In other words, `k8s.node.id:node2` will match the document. This does not impact the way the document is stored.  | `true` |
 
 Note that the `tokenizer` and the `record` have the same definition and the same effect as for the text field.
+
+The block index options also apply to `array<json>` and to unmapped fields
+when configured in `dynamic_mapping`. The indexes store candidates shared
+across the string values of all paths in each JSON field. Searches still check
+the requested path and match the wildcard against the indexed string tokens.
+Splits without these optional indexes use the ordinary search path.
 
 To search into a json object, one then needs to extend the field name with the path that will lead to the target value.
 

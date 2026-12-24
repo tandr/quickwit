@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cell::Cell;
 use std::future::Future;
 use std::ops::Range;
 use std::path::Path;
@@ -43,14 +42,9 @@ pub struct DownloadCounters {
     optional_requests: AtomicU64,
 }
 
-struct OptionalReadBudget {
-    counters: Arc<DownloadCounters>,
-    remaining: Cell<u64>,
-}
-
-// Optional reads contribute to download statistics and have a separate quota.
+// Optional reads contribute to download statistics and have a separate allowance.
 tokio::task_local! {
-    static OPTIONAL_READ_BUDGET: OptionalReadBudget;
+    static OPTIONAL_READ_COUNTERS: Arc<DownloadCounters>;
 }
 
 impl DownloadCounters {
@@ -62,22 +56,10 @@ impl DownloadCounters {
         )
     }
 
-    /// Runs best-effort reads with a separate budget. The caller may continue its ordinary
-    /// work after these reads fail or exhaust the optional budget.
-    pub async fn with_optional_read_budget<T>(
-        self: &Arc<Self>,
-        max_requests: u64,
-        read: impl Future<Output = T>,
-    ) -> T {
-        OPTIONAL_READ_BUDGET
-            .scope(
-                OptionalReadBudget {
-                    counters: self.clone(),
-                    remaining: Cell::new(max_requests),
-                },
-                read,
-            )
-            .await
+    /// Runs best-effort reads with a separate allowance from the configured read limit.
+    /// Ordinary search can continue after these reads fail or exhaust that allowance.
+    pub async fn with_optional_reads<T>(self: &Arc<Self>, read: impl Future<Output = T>) -> T {
+        OPTIONAL_READ_COUNTERS.scope(self.clone(), read).await
     }
 
     fn record_read(&self, num_bytes: u64) {
@@ -134,25 +116,20 @@ impl CountingStorage {
     ///
     /// Returns an error if the read would go over `max_num_read_requests`.
     fn start_read_request(&self, path: &Path) -> StorageResult<()> {
-        let optional_allowed = OPTIONAL_READ_BUDGET
-            .try_with(|budget| {
-                if !Arc::ptr_eq(&budget.counters, &self.counters) {
-                    return None;
-                }
-                let remaining = budget.remaining.get();
-                budget.remaining.set(remaining.saturating_sub(1));
-                Some(remaining > 0)
-            })
-            .ok()
-            .flatten();
-        if let Some(allowed) = optional_allowed {
-            self.counters
+        let optional = OPTIONAL_READ_COUNTERS
+            .try_with(|counters| Arc::ptr_eq(counters, &self.counters))
+            .unwrap_or(false);
+        if optional {
+            let started = self
+                .counters
                 .optional_requests
                 .fetch_add(1, Ordering::Relaxed);
-            return allowed.then_some(()).ok_or_else(|| {
-                StorageErrorKind::RequestLimitExceeded
-                    .with_error(anyhow::anyhow!("optional storage read budget exceeded"))
-            });
+            return (started < self.max_num_read_requests)
+                .then_some(())
+                .ok_or_else(|| {
+                    StorageErrorKind::RequestLimitExceeded
+                        .with_error(anyhow::anyhow!("optional storage read allowance exhausted"))
+                });
         }
         let num_started_requests = self.counters.requests.fetch_add(1, Ordering::Relaxed) + 1;
         if num_started_requests <= self.max_num_read_requests {
@@ -298,7 +275,7 @@ mod tests {
             CountingStorage::instrument_storage_with_request_limit(Arc::new(inner), 1);
         let path = Path::new("foo");
         counters
-            .with_optional_read_budget(1, async {
+            .with_optional_reads(async {
                 assert_eq!(
                     storage.get_slice(path, 0..1).await.unwrap().as_slice(),
                     b"h"

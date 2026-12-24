@@ -29,16 +29,17 @@ pub(super) fn write_substring_blocks(
 ) -> anyhow::Result<Option<PathBuf>> {
     let inverted = segment.inverted_index(field)?;
     let dictionary = inverted.terms();
-    let Some(mut builder) = SubstringBlockBuilder::new(dictionary.num_blocks()) else {
+    let mut output = NamedTempFile::new_in(scratch_dir)?;
+    let mut writer = BufWriter::new(output.as_file_mut());
+    let Some(mut builder) = SubstringBlockBuilder::new(dictionary.num_blocks(), &mut writer)?
+    else {
         return Ok(None);
     };
     for_each_term_block(segment, field, |block, term| {
         builder.add_term(block, term)?;
         Ok(())
     })?;
-    let mut output = NamedTempFile::new_in(scratch_dir)?;
-    let mut writer = BufWriter::new(output.as_file_mut());
-    builder.write(field, dictionary.num_terms() as u64, &mut writer)?;
+    builder.finish(field, dictionary.num_terms() as u64)?;
     writer.flush()?;
     drop(writer);
     let path = component_path(segment.segment_id(), field);

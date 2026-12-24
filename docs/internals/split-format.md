@@ -12,6 +12,12 @@ It contains the field name, type and capabilities.
 - a versioned protobuf entry named `split_recovery_metadata` containing the immutable split
   metadata and direct lineage needed to reconstruct its metastore record.
 
+Opted-in exact-term Bloom filters use an optional `<segment UUID>.exact_term_bloom.v2`
+entry per segment. A checked header binds the entry to the segment and file length.
+Each field ID addresses a fixed-size checked record, followed by separately checked
+filter pages. Readers verify the required fields on every segment before skipping
+search. Earlier filter versions and splits without these entries use ordinary search.
+
 A single-segment split with partial deletes keeps its segment ID and unchanged
 Tantivy components. Its `meta.json` names the current native `.del` file, a bitmap
 of live document IDs. The footer hotcache includes the bitmap so a remote reader

@@ -13,72 +13,46 @@
 // limitations under the License.
 
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-use anyhow::ensure;
-use quickwit_directories::term_bloom::{
-    TERM_BLOOM_FILE, TermBloomBuilder, TermBloomField, write_term_bloom_header,
-};
+use quickwit_directories::term_bloom::{TermBloomWriter, term_bloom_path};
 use tantivy::SegmentReader;
 use tantivy::schema::FieldType;
 
-const MAX_FILTER_DATA_BYTES: usize = 512 << 20;
-
-/// Write one optional helper for the packaged segment's own schema and dictionary.
+/// Write one optional helper for the packaged segment's own schema and dictionaries.
 pub(super) fn write_term_blooms(
     reader: &SegmentReader,
     fields: &BTreeSet<String>,
     scratch_dir: &Path,
 ) -> anyhow::Result<Option<PathBuf>> {
-    if fields.is_empty() || reader.has_deletes() {
-        return Ok(None);
-    }
     let schema = reader.schema();
-    let mut filters = Vec::new();
-    let mut bytes = 0;
-    for name in fields {
-        let Ok(field) = schema.get_field(name) else {
-            continue;
-        };
+    let fields = fields.iter().filter_map(|name| {
+        let field = schema.get_field(name).ok()?;
         let entry = schema.get_field_entry(field);
-        if !entry.is_indexed() || !matches!(entry.field_type(), FieldType::Str(_)) {
-            continue;
-        }
-        let dictionary = reader.inverted_index(field)?;
-        let Some(geometry) = TermBloomField::new(field, dictionary.terms().num_terms()) else {
-            continue;
-        };
-        let next_bytes = bytes + geometry.encoded_len();
-        if next_bytes > MAX_FILTER_DATA_BYTES {
-            continue;
-        }
-        bytes = next_bytes;
-        filters.push((geometry, dictionary));
-    }
-    if filters.is_empty() {
+        (entry.is_indexed()
+            && matches!(
+                entry.field_type(),
+                FieldType::Str(_) | FieldType::JsonObject(_)
+            ))
+        .then_some(field)
+    });
+    let mut fields = fields.peekable();
+    if fields.peek().is_none() {
         return Ok(None);
     }
-    filters.sort_unstable_by_key(|(geometry, _)| geometry.field().field_id());
-    let path = PathBuf::from(TERM_BLOOM_FILE);
-    let mut output = BufWriter::new(File::create(scratch_dir.join(&path))?);
-    let fields: Vec<_> = filters.iter().map(|(geometry, _)| *geometry).collect();
-    write_term_bloom_header(&mut output, reader.segment_id(), &fields)?;
-    for (geometry, dictionary) in filters {
-        let mut filter = TermBloomBuilder::new(geometry)?;
-        let mut stream = dictionary.terms().stream()?;
-        let mut terms = 0;
-        while stream.advance() {
-            filter.insert(stream.key());
-            terms += 1;
-        }
-        ensure!(
-            terms == dictionary.terms().num_terms(),
-            "incomplete term Bloom input"
-        );
-        filter.write(&mut output)?;
+    let path = term_bloom_path(reader.segment_id());
+    let mut temp_file = tempfile::NamedTempFile::new_in(scratch_dir)?;
+    let mut writer = TermBloomWriter::new(
+        BufWriter::new(temp_file.as_file_mut()),
+        reader.segment_id(),
+        schema.num_fields(),
+    )?;
+    for field in fields {
+        let dictionary = reader.inverted_index(field)?;
+        writer.write_dictionary(field, dictionary.terms(), scratch_dir)?;
     }
-    output.flush()?;
+    writer.finish()?;
+    temp_file.persist(scratch_dir.join(&path))?;
     Ok(Some(path))
 }

@@ -50,8 +50,8 @@ use quickwit_query::query_ast::{
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
-    BundleStorage, ByteRangeCache, CountingStorage, OwnedBytes, SearchSplitCache, Storage,
-    StorageResolver, TimeoutAndRetryStorage, wrap_storage_with_storage_cache,
+    BundleStorage, ByteRangeCache, CountingStorage, DownloadCounters, OwnedBytes, SearchSplitCache,
+    Storage, StorageResolver, TimeoutAndRetryStorage, wrap_storage_with_storage_cache,
 };
 use tantivy::aggregation::AggContextParams;
 use tantivy::aggregation::agg_req::{AggregationVariants, Aggregations};
@@ -59,7 +59,7 @@ use tantivy::collector::Collector;
 use tantivy::directory::FileSlice;
 use tantivy::fastfield::FastFieldReaders;
 use tantivy::index::SegmentId;
-use tantivy::schema::{Field, FieldType};
+use tantivy::schema::{Field, FieldType, Type};
 use tantivy::termdict::TermDictionary;
 use tantivy::{
     DateTime, Directory, Index, ReloadPolicy, Searcher, SegmentReader, TantivyError, Term,
@@ -372,12 +372,12 @@ pub(crate) async fn warmup(
     on_absent: &(dyn Fn(&Term, SegmentId) + Sync),
     predicate_cache: Arc<dyn PredicateCache>,
     split_id: &str,
-    split_resources: Option<(&SplitWarmupMemory, &HotDirectory)>,
+    split_resources: Option<(&SplitWarmupMemory, WildcardBlockLookup<'_>)>,
 ) -> crate::Result<WarmupOutcome> {
     debug!(warmup_info=?warmup_info);
-    let (warmup_memory, auxiliary_directory) = split_resources
-        .map_or((None, None), |(memory, directory)| {
-            (Some(memory), Some(directory as &dyn Directory))
+    let (warmup_memory, wildcard_lookup) = split_resources
+        .map_or((None, None), |(memory, lookup)| {
+            (Some(memory), Some(lookup))
         });
 
     // Early-abort optimization: the split's downloads can be cancelled as soon as
@@ -436,7 +436,7 @@ pub(crate) async fn warmup(
             split_id,
             priority,
             warmup_memory,
-            auxiliary_directory,
+            wildcard_lookup,
         )
         .await?;
         Ok::<(), SearchError>(())
@@ -638,21 +638,35 @@ impl QueryAstTransformer for WarmedHitsInjector {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WildcardBlockLookup<'a> {
+    directory: &'a dyn Directory,
+    downloads: &'a Arc<DownloadCounters>,
+}
+
 async fn wildcard_block_candidates(
-    directory: Option<&dyn Directory>,
+    lookup: Option<WildcardBlockLookup<'_>>,
     segment: &SegmentReader,
     field: Field,
     literal: Option<&LiteralWildcard>,
     path_prefix: &[u8],
     dictionary: &TermDictionary,
 ) -> Option<(usize, Vec<u32>)> {
-    let (directory, literal) = (directory?, literal?);
-    if !path_prefix.is_empty()
-        || !matches!(
-            segment.schema().get_field_entry(field).field_type(),
-            FieldType::Str(_)
-        )
-    {
+    let (
+        WildcardBlockLookup {
+            directory,
+            downloads,
+        },
+        literal,
+    ) = (lookup?, literal?);
+    let eligible = match segment.schema().get_field_entry(field).field_type() {
+        FieldType::Str(_) => path_prefix.is_empty(),
+        // Existing wildcard resolution includes the path terminator and string type.
+        // The indexes contain all string paths. The literal matcher checks this full prefix.
+        FieldType::JsonObject(_) => path_prefix.ends_with(&[0, Type::Str.to_code()]),
+        _ => false,
+    };
+    if !eligible {
         return None;
     }
     const BLOCK_INDEX_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -687,7 +701,14 @@ async fn wildcard_block_candidates(
             }
         }
     };
-    match tokio::time::timeout(BLOCK_INDEX_LOOKUP_TIMEOUT, lookup).await {
+    // The probe is cancellable through the response body and cannot spend the
+    // ordinary allowance needed for the fallback scan and postings reads.
+    match tokio::time::timeout(
+        BLOCK_INDEX_LOOKUP_TIMEOUT,
+        downloads.with_optional_reads(lookup),
+    )
+    .await
+    {
         Ok(blocks) => blocks,
         Err(_) => {
             debug!(segment_id = %segment.segment_id(), field = field.field_id(), "wildcard block index lookup timed out");
@@ -703,7 +724,7 @@ async fn warm_up_automatons(
     split_id: &str,
     priority: Priority,
     warmup_memory: Option<&SplitWarmupMemory>,
-    auxiliary_directory: Option<&dyn Directory>,
+    wildcard_lookup: Option<WildcardBlockLookup<'_>>,
 ) -> crate::Result<WarmedHits> {
     let predicate_cache = &predicate_cache;
     let mut warm_up_futures = Vec::new();
@@ -773,7 +794,7 @@ async fn warm_up_automatons(
                     };
                     let literal = warmup.literal_wildcard.as_ref();
                     let blocks = wildcard_block_candidates(
-                        auxiliary_directory,
+                        wildcard_lookup,
                         segment_reader,
                         *field,
                         literal,
@@ -1125,7 +1146,13 @@ async fn leaf_search_single_split(
             &record_absence,
             ctx.searcher_context.predicate_cache.clone(),
             &split_id,
-            Some((warmup_memory.as_ref(), &hot_directory)),
+            Some((
+                warmup_memory.as_ref(),
+                WildcardBlockLookup {
+                    directory: &hot_directory,
+                    downloads: &download_counters,
+                },
+            )),
         )
         .instrument(warmup_span.clone())
         .await
@@ -3521,9 +3548,22 @@ mod tests {
         assert_eq!(dictionary.num_blocks(), 1);
         let mut stream = dictionary.stream().unwrap();
         let mut suffixes = std::collections::BTreeSet::new();
-        let mut builder = substring_blocks::SubstringBlockBuilder::new(1).unwrap();
+        let mut substring_bytes = Vec::new();
+        let mut builder = substring_blocks::SubstringBlockBuilder::new(1, &mut substring_bytes)
+            .unwrap()
+            .unwrap();
+        let is_json = matches!(
+            segment.schema().get_field_entry(field).field_type(),
+            FieldType::JsonObject(_)
+        );
         while stream.advance() {
-            let term = stream.key();
+            let mut term = stream.key();
+            if is_json {
+                let path_end = term.iter().position(|&byte| byte == 0).unwrap();
+                term = term[path_end + 1..]
+                    .strip_prefix(&[Type::Str.to_code()])
+                    .unwrap_or_default();
+            }
             builder.add_term(0, term).unwrap();
             if let Some(ending) = EndingKey::new(std::str::from_utf8(term).unwrap()) {
                 suffixes.insert(ending);
@@ -3541,9 +3581,8 @@ mod tests {
             .atomic_write(&file_path(segment, field), suffix_bytes.get_ref())
             .unwrap();
 
-        let mut substring_bytes = Vec::new();
         builder
-            .write(field, dictionary.num_terms() as u64, &mut substring_bytes)
+            .finish(field, dictionary.num_terms() as u64)
             .unwrap();
         directory
             .atomic_write(
@@ -3563,16 +3602,34 @@ mod tests {
             r#"{
             "mode": "dynamic",
             "dynamic_mapping": {"tokenizer": "lowercase"},
-            "field_mappings": [{"name": "body", "type": "text", "tokenizer": "lowercase"}]
+            "field_mappings": [
+                {"name": "body", "type": "text", "tokenizer": "lowercase"},
+                {"name": "meta", "type": "array<json>", "tokenizer": "lowercase", "expand_dots": false}
+            ]
         }"#,
         )
         .unwrap();
         let mut index = Index::create_in_ram(mapper.schema());
         index.set_tokenizers(mapper.tokenizer_manager().tantivy_manager().clone());
         let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
-        for value in ["AAAB.É", "aab.é\n", "\naab.é", "unrelated"] {
-            let input =
-                serde_json::json!({"body": value, "custom": {"name":value, "other":"aab.é"}});
+        for input in [
+            serde_json::json!({
+                "body": "AAAB.É",
+                "custom": {"name": ["AAAB.É", 23, null]},
+                "meta": [{"k8s.name": "AAAB.É"}, {"k8s.name": false}]
+            }),
+            serde_json::json!({
+                "body": "aab.é\n",
+                "custom": {"name": "aab.é\n", "other": "aab.é"},
+                "meta": [{"k8s": {"name": "AAAB.É"}}, {"k8s.name": 42}]
+            }),
+            serde_json::json!({
+                "body": "\naab.é",
+                "custom": {"name": "\naab.é"},
+                "meta": [{"k8s.name": "\naab.é"}]
+            }),
+            serde_json::json!({"body": "unrelated", "custom.name": ["AAAB.É", true]}),
+        ] {
             let (_, doc) = mapper
                 .doc_from_json_obj(input.as_object().unwrap().clone(), 0)
                 .unwrap();
@@ -3584,11 +3641,16 @@ mod tests {
         let segment = searcher.segment_reader(0);
         let body = segment.schema().get_field("body").unwrap();
         let directory = wildcard_test_sidecars(segment, body);
+        let downloads = Arc::default();
+        let lookup = WildcardBlockLookup {
+            directory: &directory,
+            downloads: &downloads,
+        };
         let inverted = segment.inverted_index(body).unwrap();
         for missing in [Infix("absent".into()), Suffix("absent".into())] {
             assert_eq!(
                 wildcard_block_candidates(
-                    Some(&directory),
+                    Some(lookup),
                     segment,
                     body,
                     Some(&missing),
@@ -3599,14 +3661,29 @@ mod tests {
                 Some((1, Vec::new()))
             );
         }
-        for field in ["body", "custom.name"] {
+        for (field, matching_docs) in [
+            ("body", vec![0]),
+            ("custom.name", vec![0, 3]),
+            ("custom.other", vec![1]),
+            ("custom.missing", vec![]),
+            (r"meta.k8s\.name", vec![0]),
+            ("meta.k8s.name", vec![1]),
+        ] {
             for (value, literal, expected) in [
-                ("*AAB.É*", Some(Infix("aab.é".into())), vec![0]),
-                ("*AAB.É", Some(Suffix("aab.é".into())), vec![0]),
-                ("*absent*", Some(Infix("absent".into())), vec![]),
-                ("*absent", Some(Suffix("absent".into())), vec![]),
-                (r"*AAB\.É*", None, vec![0]),
-                ("*aa?.é*", None, vec![0]),
+                (
+                    "*AAB.É*",
+                    Some(Infix("aab.é".into())),
+                    matching_docs.as_slice(),
+                ),
+                (
+                    "*AAB.É",
+                    Some(Suffix("aab.é".into())),
+                    matching_docs.as_slice(),
+                ),
+                ("*absent*", Some(Infix("absent".into())), &[]),
+                ("*absent", Some(Suffix("absent".into())), &[]),
+                (r"*AAB\.É*", None, matching_docs.as_slice()),
+                ("*aa?.é*", None, matching_docs.as_slice()),
             ] {
                 let query: QueryAst = quickwit_query::query_ast::WildcardQuery {
                     field: field.to_string(),
@@ -3633,13 +3710,37 @@ mod tests {
                 .visit(&mut query)
                 .unwrap();
                 let (_, plan, _) = mapper.query_and_ast(mapper.schema(), query, false).unwrap();
-                let entry = plan
-                    .automatons_grouped_by_field
-                    .values()
-                    .flat_map(|a| a.values())
-                    .next()
-                    .unwrap();
+                let (physical_field, automatons) =
+                    plan.automatons_grouped_by_field.iter().next().unwrap();
+                let (Automaton::Regex(path, _), entry) = automatons.iter().next().unwrap();
                 assert_eq!(entry.literal_wildcard, literal);
+                let directory = wildcard_test_sidecars(segment, *physical_field);
+                let lookup = WildcardBlockLookup {
+                    directory: &directory,
+                    downloads: &downloads,
+                };
+                let inverted = segment.inverted_index(*physical_field).unwrap();
+                let candidate_blocks = wildcard_block_candidates(
+                    Some(lookup),
+                    segment,
+                    *physical_field,
+                    literal.as_ref(),
+                    path.as_deref().unwrap_or_default(),
+                    inverted.terms(),
+                )
+                .await;
+                let expected_blocks = literal.as_ref().map(|_| {
+                    if value.contains("absent") {
+                        vec![]
+                    } else {
+                        vec![0]
+                    }
+                });
+                assert_eq!(
+                    candidate_blocks,
+                    expected_blocks.map(|blocks| (1, blocks)),
+                    "{field} {value}"
+                );
                 let hits = warm_up_automatons(
                     &searcher,
                     &plan,
@@ -3647,7 +3748,7 @@ mod tests {
                     "split",
                     Priority::default(),
                     None,
-                    Some(&directory),
+                    Some(lookup),
                 )
                 .await
                 .unwrap();
@@ -3680,8 +3781,19 @@ mod tests {
         use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
         use tantivy::directory::{FileHandle, WatchCallback, WatchHandle, WritePtr};
 
-        #[derive(Clone, Debug)]
-        struct StalledRead(Arc<AtomicBool>);
+        #[derive(Clone, Debug, Default)]
+        struct StalledRead {
+            started: Arc<AtomicBool>,
+            cancelled: Arc<AtomicBool>,
+        }
+
+        struct MarkCancelled(Arc<AtomicBool>);
+
+        impl Drop for MarkCancelled {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
 
         impl HasLen for StalledRead {
             fn len(&self) -> usize {
@@ -3696,7 +3808,8 @@ mod tests {
             }
 
             async fn read_bytes_async(&self, _: Range<usize>) -> io::Result<OwnedBytes> {
-                self.0.store(true, Ordering::Relaxed);
+                self.started.store(true, Ordering::Relaxed);
+                let _cancelled = MarkCancelled(self.cancelled.clone());
                 std::future::pending().await
             }
         }
@@ -3741,12 +3854,17 @@ mod tests {
             LiteralWildcard::Suffix("ent".into()),
             LiteralWildcard::Infix("res".into()),
         ] {
-            let directory = StalledRead(Arc::default());
+            let directory = StalledRead::default();
+            let downloads = Arc::default();
+            let lookup = WildcardBlockLookup {
+                directory: &directory,
+                downloads: &downloads,
+            };
             let start = tokio::time::Instant::now();
             let result = tokio::time::timeout(
                 Duration::from_secs(2),
                 wildcard_block_candidates(
-                    Some(&directory),
+                    Some(lookup),
                     segment,
                     field,
                     Some(&literal),
@@ -3756,7 +3874,8 @@ mod tests {
             )
             .await?;
             assert_eq!(result, None);
-            assert!(directory.0.load(Ordering::Relaxed));
+            assert!(directory.started.load(Ordering::Relaxed));
+            assert!(directory.cancelled.load(Ordering::Relaxed));
             assert_eq!(start.elapsed(), Duration::from_secs(1));
         }
         Ok(())

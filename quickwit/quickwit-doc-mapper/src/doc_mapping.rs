@@ -132,7 +132,7 @@ pub struct DocMapping {
     #[serde(default)]
     pub tag_fields: BTreeSet<String>,
 
-    /// Indexed text fields that opt in to exact-term Bloom routing.
+    /// Indexed text or JSON fields that opt in to exact-term Bloom routing.
     #[schema(value_type = Vec<String>)]
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub term_bloom_fields: BTreeSet<String>,
