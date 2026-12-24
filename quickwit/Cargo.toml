@@ -303,6 +303,7 @@ vrl = { version = "0.41", default-features = false, features = [
 ] }
 warp = { version = "0.4", features = ["server", "test"] }
 wiremock = "0.6"
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 zstd = { version = "0.14", default-features = false }
 
 aws-config = "1.13"
@@ -377,8 +378,8 @@ quickwit-storage = { path = "quickwit-storage" }
 quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
-# This is the tip of tantivy main.
-tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "8909d7283288dceb397bbbd10aae746b77529c16", default-features = false, features = [
+# Pin both workspace dependencies to the same Tantivy revision.
+tantivy = { git = "https://github.com/tandr/tantivy.git", rev = "f321aba2f7bae72886e97417fa19a76770792d3b", default-features = false, features = [
   "jitexpr",
   "lz4-compression",
   "mmap",
@@ -388,7 +389,8 @@ tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "8909d728328
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/quickwit-oss/tantivy/", rev = "8909d7283288dceb397bbbd10aae746b77529c16" }
+tantivy-common = { git = "https://github.com/tandr/tantivy.git", rev = "f321aba2f7bae72886e97417fa19a76770792d3b" }
+tantivy-sstable = { git = "https://github.com/tandr/tantivy.git", rev = "f321aba2f7bae72886e97417fa19a76770792d3b" }
 tantivy-fst = "0.5"
 
 [patch.crates-io]

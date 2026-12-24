@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::Cell;
+use std::future::Future;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -37,8 +39,18 @@ use crate::{
 pub struct DownloadCounters {
     bytes: AtomicU64,
     /// Read requests started, including the ones that failed or are still in flight.
-    /// Used to enforce `CountingStorage::max_num_read_requests`.
     requests: AtomicU64,
+    optional_requests: AtomicU64,
+}
+
+struct OptionalReadBudget {
+    counters: Arc<DownloadCounters>,
+    remaining: Cell<u64>,
+}
+
+// Optional reads contribute to download statistics and have a separate quota.
+tokio::task_local! {
+    static OPTIONAL_READ_BUDGET: OptionalReadBudget;
 }
 
 impl DownloadCounters {
@@ -46,8 +58,26 @@ impl DownloadCounters {
     pub fn snapshot(&self) -> (u64, u64) {
         (
             self.bytes.load(Ordering::Relaxed),
-            self.requests.load(Ordering::Relaxed),
+            self.requests.load(Ordering::Relaxed) + self.optional_requests.load(Ordering::Relaxed),
         )
+    }
+
+    /// Runs best-effort reads with a separate budget. The caller may continue its ordinary
+    /// work after these reads fail or exhaust the optional budget.
+    pub async fn with_optional_read_budget<T>(
+        self: &Arc<Self>,
+        max_requests: u64,
+        read: impl Future<Output = T>,
+    ) -> T {
+        OPTIONAL_READ_BUDGET
+            .scope(
+                OptionalReadBudget {
+                    counters: self.clone(),
+                    remaining: Cell::new(max_requests),
+                },
+                read,
+            )
+            .await
     }
 
     fn record_read(&self, num_bytes: u64) {
@@ -104,6 +134,26 @@ impl CountingStorage {
     ///
     /// Returns an error if the read would go over `max_num_read_requests`.
     fn start_read_request(&self, path: &Path) -> StorageResult<()> {
+        let optional_allowed = OPTIONAL_READ_BUDGET
+            .try_with(|budget| {
+                if !Arc::ptr_eq(&budget.counters, &self.counters) {
+                    return None;
+                }
+                let remaining = budget.remaining.get();
+                budget.remaining.set(remaining.saturating_sub(1));
+                Some(remaining > 0)
+            })
+            .ok()
+            .flatten();
+        if let Some(allowed) = optional_allowed {
+            self.counters
+                .optional_requests
+                .fetch_add(1, Ordering::Relaxed);
+            return allowed.then_some(()).ok_or_else(|| {
+                StorageErrorKind::RequestLimitExceeded
+                    .with_error(anyhow::anyhow!("optional storage read budget exceeded"))
+            });
+        }
         let num_started_requests = self.counters.requests.fetch_add(1, Ordering::Relaxed) + 1;
         if num_started_requests <= self.max_num_read_requests {
             return Ok(());
@@ -239,6 +289,35 @@ mod tests {
         let (download_num_bytes, download_num_requests) = counters.snapshot();
         assert_eq!(download_num_bytes, 10);
         assert_eq!(download_num_requests, 2);
+    }
+
+    #[tokio::test]
+    async fn test_optional_storage_budget_preserves_required_reads() {
+        let inner = RamStorageBuilder::default().put("foo", b"hello").build();
+        let (storage, counters) =
+            CountingStorage::instrument_storage_with_request_limit(Arc::new(inner), 1);
+        let path = Path::new("foo");
+        counters
+            .with_optional_read_budget(1, async {
+                assert_eq!(
+                    storage.get_slice(path, 0..1).await.unwrap().as_slice(),
+                    b"h"
+                );
+                assert_eq!(
+                    storage.get_slice(path, 0..1).await.unwrap_err().kind(),
+                    StorageErrorKind::RequestLimitExceeded
+                );
+            })
+            .await;
+        assert_eq!(
+            storage.get_slice(path, 1..2).await.unwrap().as_slice(),
+            b"e"
+        );
+        assert_eq!(
+            storage.get_slice(path, 1..2).await.unwrap_err().kind(),
+            StorageErrorKind::RequestLimitExceeded
+        );
+        assert_eq!(counters.snapshot(), (2, 4));
     }
 
     #[tokio::test]

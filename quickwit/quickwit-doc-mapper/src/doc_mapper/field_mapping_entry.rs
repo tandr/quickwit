@@ -18,7 +18,7 @@ use std::sync::LazyLock;
 
 use anyhow::bail;
 use base64::prelude::{BASE64_STANDARD, Engine};
-use quickwit_common::true_fn;
+use quickwit_common::{is_false, true_fn};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -489,6 +489,12 @@ pub struct QuickwitTextOptions {
         ),
     )]
     pub indexing_options: Option<TextIndexingOptions>,
+    /// Whether to build a block index for literal suffix searches on this text field.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suffix_block_index: bool,
+    /// Whether to build a block index for literal substring searches on this text field.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub substring_block_index: bool,
     #[serde(default = "true_fn")]
     pub stored: bool,
     #[serde(default)]
@@ -627,6 +633,8 @@ impl Default for QuickwitTextOptions {
         Self {
             description: None,
             indexing_options: Some(TextIndexingOptions::default()),
+            suffix_block_index: false,
+            substring_block_index: false,
             stored: true,
             fast: FastFieldOptions::default(),
             output_format: None,

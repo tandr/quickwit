@@ -32,7 +32,9 @@ use futures::stream::{self, FuturesUnordered};
 use quickwit_common::pretty::PrettySample;
 use quickwit_common::thread_pool::with_priority::Priority;
 use quickwit_common::uri::Uri;
-use quickwit_directories::{CachingDirectory, HotDirectory, MemoryReserver, StorageDirectory};
+use quickwit_directories::{
+    CachingDirectory, HotDirectory, MemoryReserver, StorageDirectory, substring_blocks,
+};
 use quickwit_doc_mapper::{Automaton, DocMapper, FastFieldWarmupInfo, TermRange, WarmupInfo};
 use quickwit_metrics::HistogramTimer;
 use quickwit_proto::search::lambda_single_split_result::Outcome;
@@ -42,7 +44,7 @@ use quickwit_proto::search::{
 };
 use quickwit_proto::types::SplitId;
 use quickwit_query::query_ast::{
-    BoolQuery, CacheNode, HitSet, LiteralInfix, MarkAutomatonCacheMisses, PredicateCache,
+    BoolQuery, CacheNode, HitSet, LiteralWildcard, MarkAutomatonCacheMisses, PredicateCache,
     PredicateCacheInjector, QueryAst, QueryAstTransformer, QueryAstVisitorMut, RangeQuery,
     TermQuery, get_or_compile_cached_fst_regex, wrap_automaton_predicates,
 };
@@ -57,8 +59,11 @@ use tantivy::collector::Collector;
 use tantivy::directory::FileSlice;
 use tantivy::fastfield::FastFieldReaders;
 use tantivy::index::SegmentId;
-use tantivy::schema::Field;
-use tantivy::{DateTime, Index, ReloadPolicy, Searcher, TantivyError, Term};
+use tantivy::schema::{Field, FieldType};
+use tantivy::termdict::TermDictionary;
+use tantivy::{
+    DateTime, Directory, Index, ReloadPolicy, Searcher, SegmentReader, TantivyError, Term,
+};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::*;
@@ -367,9 +372,13 @@ pub(crate) async fn warmup(
     on_absent: &(dyn Fn(&Term, SegmentId) + Sync),
     predicate_cache: Arc<dyn PredicateCache>,
     split_id: &str,
-    warmup_memory: Option<&SplitWarmupMemory>,
+    split_resources: Option<(&SplitWarmupMemory, &HotDirectory)>,
 ) -> crate::Result<WarmupOutcome> {
     debug!(warmup_info=?warmup_info);
+    let (warmup_memory, auxiliary_directory) = split_resources
+        .map_or((None, None), |(memory, directory)| {
+            (Some(memory), Some(directory as &dyn Directory))
+        });
 
     // Early-abort optimization: the split's downloads can be cancelled as soon as
     // a *required* term is found to have an empty posting list, which proves the
@@ -427,6 +436,7 @@ pub(crate) async fn warmup(
             split_id,
             priority,
             warmup_memory,
+            auxiliary_directory,
         )
         .await?;
         Ok::<(), SearchError>(())
@@ -628,6 +638,64 @@ impl QueryAstTransformer for WarmedHitsInjector {
     }
 }
 
+async fn wildcard_block_candidates(
+    directory: Option<&dyn Directory>,
+    segment: &SegmentReader,
+    field: Field,
+    literal: Option<&LiteralWildcard>,
+    path_prefix: &[u8],
+    dictionary: &TermDictionary,
+) -> Option<(usize, Vec<u32>)> {
+    let (directory, literal) = (directory?, literal?);
+    if !path_prefix.is_empty()
+        || !matches!(
+            segment.schema().get_field_entry(field).field_type(),
+            FieldType::Str(_)
+        )
+    {
+        return None;
+    }
+    const BLOCK_INDEX_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+    let lookup = async {
+        match literal {
+            LiteralWildcard::Suffix(suffix) => {
+                crate::suffix_block_index::candidate_blocks(
+                    directory, segment, field, suffix, dictionary,
+                )
+                .await
+            }
+            LiteralWildcard::Infix(needle) => {
+                let path = substring_blocks::component_path(segment.segment_id(), field);
+                let file = directory.open_read(&path).ok()?;
+                let block_count = dictionary.num_blocks();
+                let blocks = substring_blocks::candidate_blocks(
+                    &file,
+                    field,
+                    block_count,
+                    dictionary.num_terms() as u64,
+                    needle.as_bytes(),
+                )
+                .await?;
+                debug!(
+                    segment_id = %segment.segment_id(),
+                    field = field.field_id(),
+                    selected_blocks = blocks.len(),
+                    total_blocks = block_count,
+                    "substring block selection"
+                );
+                Some((block_count, blocks))
+            }
+        }
+    };
+    match tokio::time::timeout(BLOCK_INDEX_LOOKUP_TIMEOUT, lookup).await {
+        Ok(blocks) => blocks,
+        Err(_) => {
+            debug!(segment_id = %segment.segment_id(), field = field.field_id(), "wildcard block index lookup timed out");
+            None
+        }
+    }
+}
+
 async fn warm_up_automatons(
     searcher: &Searcher,
     warmup_info: &WarmupInfo,
@@ -635,9 +703,27 @@ async fn warm_up_automatons(
     split_id: &str,
     priority: Priority,
     warmup_memory: Option<&SplitWarmupMemory>,
+    auxiliary_directory: Option<&dyn Directory>,
 ) -> crate::Result<WarmedHits> {
     let predicate_cache = &predicate_cache;
     let mut warm_up_futures = Vec::new();
+    let compile_automaton = |automaton| async move {
+        crate::search_thread_pool()
+            .run_cpu_intensive_with_priority(priority, move || {
+                let Automaton::Regex(path, regex) = automaton;
+                let automaton = get_or_compile_cached_fst_regex(&regex).ok_or_else(|| {
+                    SearchError::InvalidArgument(format!(
+                        "failed to parse regex `{regex}` during warmup"
+                    ))
+                })?;
+                Ok::<_, SearchError>(quickwit_query::query_ast::JsonPathPrefix {
+                    automaton,
+                    prefix: path.unwrap_or_default(),
+                })
+            })
+            .await
+            .map_err(|_| SearchError::Internal("automaton compilation task panicked".to_string()))?
+    };
     let cpu_intensive_executor = |task| async move {
         crate::search_thread_pool()
             .run_cpu_intensive_with_priority(priority, task)
@@ -651,24 +737,7 @@ async fn warm_up_automatons(
                 let inv_idx = inv_idx.clone();
                 let automaton = automaton.clone();
                 warm_up_futures.push(async move {
-                    let automaton = crate::search_thread_pool()
-                        .run_cpu_intensive_with_priority(priority, move || {
-                            let Automaton::Regex(path, regex) = automaton;
-                            let automaton =
-                                get_or_compile_cached_fst_regex(&regex).ok_or_else(|| {
-                                    SearchError::InvalidArgument(format!(
-                                        "failed to parse regex `{regex}` during warmup"
-                                    ))
-                                })?;
-                            Ok::<_, SearchError>(quickwit_query::query_ast::JsonPathPrefix {
-                                automaton,
-                                prefix: path.unwrap_or_default(),
-                            })
-                        })
-                        .await
-                        .map_err(|_| {
-                            SearchError::Internal("automaton compilation task panicked".to_string())
-                        })??;
+                    let automaton = compile_automaton(automaton).await?;
                     if warmup.warm_postings {
                         // The callback API preserves request priority, unlike Tantivy's concrete
                         // executor.
@@ -702,23 +771,31 @@ async fn warm_up_automatons(
                             result
                         }))
                     };
-                    let infix = warmup
-                        .literal_infix
-                        .as_deref()
-                        .and_then(|literal| LiteralInfix::new(&automaton.prefix, literal));
+                    let literal = warmup.literal_wildcard.as_ref();
+                    let blocks = wildcard_block_candidates(
+                        auxiliary_directory,
+                        segment_reader,
+                        *field,
+                        literal,
+                        &automaton.prefix,
+                        inv_idx.terms(),
+                    )
+                    .await;
+                    let matcher = literal.map(|literal| literal.matcher(automaton.prefix.clone()));
                     let max_doc = segment_reader.max_doc();
-                    let bitset = if let Some(infix) = infix {
-                        inv_idx
-                            .create_bitset_for_automaton(infix, max_doc, timed_executor)
-                            .await
-                    } else {
-                        inv_idx
-                            .create_bitset_for_automaton(automaton, max_doc, timed_executor)
-                            .await
-                    }
-                    .map_err(|error| {
-                        SearchError::from(error).with_context("failed to build automaton hitset")
-                    })?;
+                    let bitset = inv_idx
+                        .create_bitset_for_matching_terms_with_blocks(
+                            automaton,
+                            matcher,
+                            blocks,
+                            max_doc,
+                            timed_executor,
+                        )
+                        .await
+                        .map_err(|error| {
+                            SearchError::from(error)
+                                .with_context("failed to build automaton hitset")
+                        })?;
                     let (hits, cpu_time) = crate::search_thread_pool()
                         .run_cpu_intensive_with_priority(priority, move || {
                             let start = Instant::now();
@@ -1003,7 +1080,17 @@ async fn leaf_search_single_split(
         .collect::<FuturesUnordered<_>>()
         .any(|entry| ready(matches!(entry, Some((_segment_id, hits)) if hits.is_empty())))
         .await;
-    let warmup_outcome = if cached_known_empty {
+    let warmup_outcome = if cached_known_empty
+        || crate::term_bloom::proves_no_matches(
+            &hot_directory,
+            &searcher,
+            query.as_ref(),
+            &warmup_info.required_terms,
+            ctx.doc_mapper.term_bloom_fields(),
+            &download_counters,
+        )
+        .await
+    {
         WarmupOutcome::NoMatches
     } else {
         // Record every required term proven absent during warmup, so any future query
@@ -1038,7 +1125,7 @@ async fn leaf_search_single_split(
             &record_absence,
             ctx.searcher_context.predicate_cache.clone(),
             &split_id,
-            Some(warmup_memory.as_ref()),
+            Some((warmup_memory.as_ref(), &hot_directory)),
         )
         .instrument(warmup_span.clone())
         .await
@@ -3425,8 +3512,51 @@ mod tests {
         }
     }
 
+    fn wildcard_test_sidecars(segment: &SegmentReader, field: Field) -> RamDirectory {
+        use quickwit_directories::suffix_block_index::{EndingKey, file_path, write_index};
+
+        let directory = RamDirectory::create();
+        let inverted = segment.inverted_index(field).unwrap();
+        let dictionary = inverted.terms();
+        assert_eq!(dictionary.num_blocks(), 1);
+        let mut stream = dictionary.stream().unwrap();
+        let mut suffixes = std::collections::BTreeSet::new();
+        let mut builder = substring_blocks::SubstringBlockBuilder::new(1).unwrap();
+        while stream.advance() {
+            let term = stream.key();
+            builder.add_term(0, term).unwrap();
+            if let Some(ending) = EndingKey::new(std::str::from_utf8(term).unwrap()) {
+                suffixes.insert(ending);
+            }
+        }
+        let mut suffix_bytes = std::io::Cursor::new(Vec::new());
+        write_index(
+            &mut suffix_bytes,
+            dictionary.num_terms(),
+            1,
+            suffixes.into_iter().map(|ending| Ok((ending, 0))),
+        )
+        .unwrap();
+        directory
+            .atomic_write(&file_path(segment, field), suffix_bytes.get_ref())
+            .unwrap();
+
+        let mut substring_bytes = Vec::new();
+        builder
+            .write(field, dictionary.num_terms() as u64, &mut substring_bytes)
+            .unwrap();
+        directory
+            .atomic_write(
+                &substring_blocks::component_path(segment.segment_id(), field),
+                &substring_bytes,
+            )
+            .unwrap();
+        directory
+    }
+
     #[tokio::test]
-    async fn test_literal_infix_warmup_matches_direct_search() {
+    async fn test_literal_wildcard_warmup_matches_direct_search() {
+        use quickwit_query::query_ast::LiteralWildcard::{Infix, Suffix};
         use tantivy::{DocSet, TERMINATED};
 
         let mapper: DocMapper = serde_json::from_str(
@@ -3451,10 +3581,30 @@ mod tests {
         writer.commit().unwrap();
         let searcher = index.reader().unwrap().searcher();
         let cache = SearcherContext::for_test().predicate_cache.clone();
+        let segment = searcher.segment_reader(0);
+        let body = segment.schema().get_field("body").unwrap();
+        let directory = wildcard_test_sidecars(segment, body);
+        let inverted = segment.inverted_index(body).unwrap();
+        for missing in [Infix("absent".into()), Suffix("absent".into())] {
+            assert_eq!(
+                wildcard_block_candidates(
+                    Some(&directory),
+                    segment,
+                    body,
+                    Some(&missing),
+                    &[],
+                    inverted.terms()
+                )
+                .await,
+                Some((1, Vec::new()))
+            );
+        }
         for field in ["body", "custom.name"] {
             for (value, literal, expected) in [
-                ("*AAB.É*", Some("aab.é"), vec![0]),
-                ("*absent*", Some("absent"), vec![]),
+                ("*AAB.É*", Some(Infix("aab.é".into())), vec![0]),
+                ("*AAB.É", Some(Suffix("aab.é".into())), vec![0]),
+                ("*absent*", Some(Infix("absent".into())), vec![]),
+                ("*absent", Some(Suffix("absent".into())), vec![]),
                 (r"*AAB\.É*", None, vec![0]),
                 ("*aa?.é*", None, vec![0]),
             ] {
@@ -3470,7 +3620,7 @@ mod tests {
                     plan.automatons_grouped_by_field
                         .values()
                         .flat_map(|a| a.values())
-                        .all(|entry| entry.warm_postings && entry.literal_infix.is_none())
+                        .all(|entry| entry.warm_postings && entry.literal_wildcard.is_none())
                 );
                 let direct_hits = searcher
                     .search(&direct, &tantivy::collector::DocSetCollector)
@@ -3489,7 +3639,7 @@ mod tests {
                     .flat_map(|a| a.values())
                     .next()
                     .unwrap();
-                assert_eq!(entry.literal_infix.as_deref(), literal);
+                assert_eq!(entry.literal_wildcard, literal);
                 let hits = warm_up_automatons(
                     &searcher,
                     &plan,
@@ -3497,6 +3647,7 @@ mod tests {
                     "split",
                     Priority::default(),
                     None,
+                    Some(&directory),
                 )
                 .await
                 .unwrap();
@@ -3515,6 +3666,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wildcard_block_index_stalled_read_falls_back() -> anyhow::Result<()> {
+        use std::io;
+        use std::ops::Range;
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+
+        use quickwit_storage::OwnedBytes;
+        use tantivy::HasLen;
+        use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
+        use tantivy::directory::{FileHandle, WatchCallback, WatchHandle, WritePtr};
+
+        #[derive(Clone, Debug)]
+        struct StalledRead(Arc<AtomicBool>);
+
+        impl HasLen for StalledRead {
+            fn len(&self) -> usize {
+                20_000
+            }
+        }
+
+        #[async_trait]
+        impl FileHandle for StalledRead {
+            fn read_bytes(&self, _: Range<usize>) -> io::Result<OwnedBytes> {
+                panic!("wildcard indexes must read asynchronously")
+            }
+
+            async fn read_bytes_async(&self, _: Range<usize>) -> io::Result<OwnedBytes> {
+                self.0.store(true, Ordering::Relaxed);
+                std::future::pending().await
+            }
+        }
+
+        impl Directory for StalledRead {
+            fn get_file_handle(&self, _: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+                Ok(Arc::new(self.clone()))
+            }
+            fn exists(&self, _: &Path) -> Result<bool, OpenReadError> {
+                Ok(true)
+            }
+            fn delete(&self, _: &Path) -> Result<(), DeleteError> {
+                unreachable!()
+            }
+            fn open_write(&self, _: &Path) -> Result<WritePtr, OpenWriteError> {
+                unreachable!()
+            }
+            fn atomic_read(&self, _: &Path) -> Result<Vec<u8>, OpenReadError> {
+                unreachable!()
+            }
+            fn atomic_write(&self, _: &Path, _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+            fn sync_directory(&self) -> io::Result<()> {
+                unreachable!()
+            }
+            fn watch(&self, _: WatchCallback) -> tantivy::Result<WatchHandle> {
+                unreachable!()
+            }
+        }
+
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("body", tantivy::schema::TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000)?;
+        writer.add_document(tantivy::doc!(field => "present"))?;
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let segment = searcher.segment_reader(0);
+        let inverted = segment.inverted_index(field)?;
+        for literal in [
+            LiteralWildcard::Suffix("ent".into()),
+            LiteralWildcard::Infix("res".into()),
+        ] {
+            let directory = StalledRead(Arc::default());
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                wildcard_block_candidates(
+                    Some(&directory),
+                    segment,
+                    field,
+                    Some(&literal),
+                    &[],
+                    inverted.terms(),
+                ),
+            )
+            .await?;
+            assert_eq!(result, None);
+            assert!(directory.0.load(Ordering::Relaxed));
+            assert_eq!(start.elapsed(), Duration::from_secs(1));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -3546,6 +3791,7 @@ mod tests {
             predicate_cache.clone(),
             split_id,
             Priority::default(),
+            None,
             None,
         )
         .await
@@ -3608,6 +3854,7 @@ mod tests {
             "split",
             Priority::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3622,7 +3869,7 @@ mod tests {
                     quickwit_doc_mapper::AutomatonWarmup {
                         warm_postings: true,
                         cache_keys: HashSet::from(["combined-key".to_string()]),
-                        literal_infix: None,
+                        literal_wildcard: None,
                     },
                 )]),
             )]),
@@ -3634,6 +3881,7 @@ mod tests {
             predicate_cache,
             "split",
             Priority::default(),
+            None,
             None,
         )
         .await

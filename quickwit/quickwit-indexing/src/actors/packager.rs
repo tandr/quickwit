@@ -24,15 +24,19 @@ use itertools::Itertools;
 use quickwit_actors::{Actor, ActorContext, ActorExitStatus, Handler, Mailbox, QueueCapacity};
 use quickwit_common::runtimes::RuntimeType;
 use quickwit_common::temp_dir::TempDirectory;
-use quickwit_directories::write_hotcache;
+use quickwit_directories::write_hotcache_with_extra_files;
 use quickwit_doc_mapper::tag_pruning::append_to_tag_set;
-use quickwit_doc_mapper::{NamedField, validate_tag};
+use quickwit_doc_mapper::{DocMapper, NamedField, validate_tag};
 use quickwit_proto::search::{ListFieldsEntry, ListFieldsMetadata, ListFieldsType};
 use tantivy::index::FieldMetadata;
 use tantivy::schema::{FieldType, Type};
-use tantivy::{IndexMeta, InvertedIndexReader, ReloadPolicy};
+use tantivy::{IndexMeta, InvertedIndexReader, ReloadPolicy, SegmentReader};
 use tokio::runtime::Handle;
 use tracing::{debug, info, instrument, warn};
+
+mod substring_blocks;
+mod suffix_blocks;
+mod term_blocks;
 
 /// Maximum distinct values allowed for a tag field within a split.
 const MAX_VALUES_PER_TAG_FIELD: usize = if cfg!(any(test, feature = "testsuite")) {
@@ -42,6 +46,7 @@ const MAX_VALUES_PER_TAG_FIELD: usize = if cfg!(any(test, feature = "testsuite")
 };
 
 use crate::actors::Uploader;
+use crate::actors::term_bloom::write_term_blooms;
 use crate::models::{
     EmptySplit, IndexedSplit, IndexedSplitBatch, PackagedSplit, PackagedSplitBatch, SplitStats,
 };
@@ -64,6 +69,9 @@ pub struct Packager {
     /// Tag field names from the index config, resolved against each split's own schema because
     /// splits being merged or deleted may come from an older doc mapping.
     tag_field_names: BTreeSet<String>,
+    suffix_block_fields: BTreeSet<String>,
+    substring_block_fields: BTreeSet<String>,
+    term_bloom_fields: BTreeSet<String>,
 }
 
 impl Packager {
@@ -76,7 +84,18 @@ impl Packager {
             actor_name,
             uploader_mailbox,
             tag_field_names,
+            suffix_block_fields: BTreeSet::new(),
+            substring_block_fields: BTreeSet::new(),
+            term_bloom_fields: BTreeSet::new(),
         }
+    }
+
+    /// Applies the currently configured per-field auxiliary indexes to future splits.
+    pub fn with_doc_mapper(mut self, doc_mapper: &DocMapper) -> Self {
+        self.suffix_block_fields = doc_mapper.suffix_block_fields();
+        self.substring_block_fields = doc_mapper.substring_block_fields();
+        self.term_bloom_fields = doc_mapper.term_bloom_fields().clone();
+        self
     }
 
     pub fn process_indexed_split(
@@ -86,7 +105,7 @@ impl Packager {
     ) -> anyhow::Result<PackagedSplit> {
         let index_meta = split.index.load_metas()?;
         assert_eq!(index_meta.segments.len(), 1);
-        let packaged_split = create_packaged_split(&index_meta, split, &self.tag_field_names, ctx)?;
+        let packaged_split = create_packaged_split(&index_meta, split, self, ctx)?;
         Ok(packaged_split)
     }
 }
@@ -203,10 +222,62 @@ fn list_split_files(
     Ok(split_files)
 }
 
-fn build_hotcache<W: io::Write>(split_path: &Path, out: &mut W) -> anyhow::Result<()> {
+fn build_hotcache<W: io::Write>(
+    split_path: &Path,
+    extra_files: &[PathBuf],
+    out: &mut W,
+) -> anyhow::Result<()> {
     let mmap_directory = tantivy::directory::MmapDirectory::open(split_path)?;
-    write_hotcache(mmap_directory, out)?;
+    write_hotcache_with_extra_files(mmap_directory, extra_files, out)?;
     Ok(())
+}
+
+fn build_auxiliary_files(
+    segment: &SegmentReader,
+    packager: &Packager,
+    scratch_path: &Path,
+    ctx: &ActorContext<Packager>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for name in packager
+        .suffix_block_fields
+        .union(&packager.substring_block_fields)
+    {
+        let Ok(field) = segment.schema().get_field(name) else {
+            continue;
+        };
+        let entry = segment.schema().get_field_entry(field);
+        if !entry.is_indexed() || !matches!(entry.field_type(), FieldType::Str(_)) {
+            continue;
+        }
+        let _guard = ctx.protect_zone();
+        let mut collect = |result: anyhow::Result<Option<PathBuf>>, kind| match result {
+            Ok(Some(path)) => paths.push(path),
+            Ok(None) => (),
+            Err(error) => warn!(field = %name, kind, %error, "skipping term block index"),
+        };
+        if packager.suffix_block_fields.contains(name) {
+            collect(
+                suffix_blocks::write_suffix_blocks(segment, field, scratch_path),
+                "suffix",
+            );
+        }
+        if packager.substring_block_fields.contains(name) {
+            collect(
+                substring_blocks::write_substring_blocks(segment, field, scratch_path),
+                "substring",
+            );
+        }
+    }
+    if !packager.term_bloom_fields.is_empty() {
+        let _guard = ctx.protect_zone();
+        match write_term_blooms(segment, &packager.term_bloom_fields, scratch_path) {
+            Ok(Some(path)) => paths.push(path),
+            Ok(None) => (),
+            Err(error) => warn!(%error, "skipping exact-term Bloom filters"),
+        }
+    }
+    paths
 }
 
 /// Attempts to exhaustively extract the list of terms in a
@@ -267,11 +338,12 @@ fn try_extract_terms(
 fn create_packaged_split(
     index_meta: &IndexMeta,
     split: IndexedSplit,
-    tag_field_names: &BTreeSet<String>,
+    packager: &Packager,
     ctx: &ActorContext<Packager>,
 ) -> anyhow::Result<PackagedSplit> {
     debug!(split_id = %split.split_id(), "create-packaged-split");
-    let split_files = list_split_files(index_meta, &split.split_scratch_directory)?;
+    let mut split_files = list_split_files(index_meta, &split.split_scratch_directory)?;
+    let tag_field_names = &packager.tag_field_names;
 
     // Extracts tag values from inverted indexes only when a field cardinality is less
     // than `MAX_VALUES_PER_TAG_FIELD`.
@@ -326,14 +398,22 @@ fn create_packaged_split(
 
     ctx.record_progress();
 
+    let searcher = index_reader.searcher();
+    let scratch_path = split.split_scratch_directory.path();
+    let extra_files = searcher
+        .segment_readers()
+        .first()
+        .map(|segment| build_auxiliary_files(segment, packager, scratch_path, ctx))
+        .unwrap_or_default();
+    split_files.extend(extra_files.iter().map(|path| scratch_path.join(path)));
+
     debug!(split_id = %split.split_id(), "build-hotcache");
     let mut hotcache_bytes = Vec::new();
-    build_hotcache(split.split_scratch_directory.path(), &mut hotcache_bytes)?;
+    build_hotcache(scratch_path, &extra_files, &mut hotcache_bytes)?;
     ctx.record_progress();
 
     let serialized_split_fields = serialize_fields_metadata(&fields_metadata);
 
-    let searcher = index_reader.searcher();
     let split_stats = match searcher.segment_readers().first() {
         Some(segment_reader) => SplitStats::compute(
             segment_reader,
@@ -576,6 +656,85 @@ mod tests {
             .iter()
             .map(|field_name| (*field_name).to_string())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn test_packager_bundles_term_block_indexes_and_bloom() -> anyhow::Result<()> {
+        use quickwit_directories::term_bloom::{TERM_BLOOM_FILE, TermBloomReader};
+        use quickwit_directories::{HotDirectory, substring_blocks, suffix_block_index};
+        use tantivy::Directory;
+        use tantivy::directory::OwnedBytes;
+
+        let mapper: DocMapper = serde_json::from_value(serde_json::json!({
+            "term_bloom_fields": ["tag_str"],
+            "field_mappings": [{"name": "tag_str", "type": "array<text>",
+                                "tokenizer": "raw", "suffix_block_index": true, "substring_block_index": true}]
+        }))?;
+        let indexed_split = make_indexed_split_for_test(&[DateTime::from_timestamp_secs(1)])?;
+        let searcher = indexed_split.index.reader()?.searcher();
+        let segment = searcher.segment_reader(0);
+        let field = searcher.schema().get_field("tag_str")?;
+        let path = suffix_block_index::file_path(segment, field);
+        let substring_path = substring_blocks::component_path(segment.segment_id(), field);
+        let universe = Universe::with_accelerated_time();
+        let (mailbox, inbox) = universe.create_test_mailbox();
+        let packager =
+            Packager::new("TestPackager", BTreeSet::new(), mailbox).with_doc_mapper(&mapper);
+        let (packager_mailbox, handle) = universe.spawn_builder().spawn(packager);
+        packager_mailbox
+            .send_message(IndexedSplitBatch {
+                splits: vec![indexed_split],
+                context: SplitBatchContext::default(),
+            })
+            .await?;
+        assert_eq!(
+            handle.process_pending_and_observe().await.obs_type,
+            ObservationType::Alive
+        );
+        let messages = inbox.drain_for_test();
+        universe.assert_quit().await;
+        let batch = messages[0].downcast_ref::<PackagedSplitBatch>().unwrap();
+        let split = &batch.splits[0];
+        let root = split.split_scratch_directory.path();
+        assert!(split.split_files.contains(&root.join(&path)));
+        assert!(split.split_files.contains(&root.join(&substring_path)));
+        let directory = HotDirectory::open(
+            MmapDirectory::open(root)?,
+            OwnedBytes::new(split.hotcache_bytes.clone()),
+        )?;
+        let dictionary = segment.inverted_index(field)?;
+        let dictionary = dictionary.terms();
+        let bloom_path = Path::new(TERM_BLOOM_FILE);
+        assert!(split.split_files.contains(&root.join(bloom_path)));
+        let bloom = TermBloomReader::open(directory.open_read(bloom_path)?, segment.segment_id())
+            .await
+            .expect("packaged term Bloom header should be readable through the hot directory");
+        assert!(!bloom.proves_absence(field, b"value").await);
+        assert!(bloom.proves_absence(field, b"nonexistent").await);
+        let file = directory.open_read(&path)?;
+        assert_eq!(
+            suffix_block_index::candidate_blocks(
+                &file,
+                "alue",
+                dictionary.num_terms(),
+                dictionary.num_blocks()
+            )
+            .await?,
+            Some(vec![0])
+        );
+        let substring_file = directory.open_read(&substring_path)?;
+        assert_eq!(
+            substring_blocks::candidate_blocks(
+                &substring_file,
+                field,
+                dictionary.num_blocks(),
+                dictionary.num_terms() as u64,
+                b"alu",
+            )
+            .await,
+            Some(vec![0])
+        );
+        Ok(())
     }
 
     #[tokio::test]

@@ -30,6 +30,7 @@ mod invoker;
 /// Leaf search operations.
 pub mod leaf;
 mod leaf_cache;
+mod term_bloom;
 mod list_fields;
 mod list_terms;
 mod metrics_trackers;
@@ -44,6 +45,7 @@ pub(crate) mod top_k_collector;
 mod metrics;
 mod search_permit_provider;
 mod split_warmup_memory;
+mod suffix_block_index;
 mod warmup_memory;
 
 #[cfg(test)]

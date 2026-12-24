@@ -490,6 +490,16 @@ pub fn write_hotcache<D: Directory>(
     directory: D,
     output: &mut dyn io::Write,
 ) -> tantivy::Result<()> {
+    write_hotcache_with_extra_files(directory, &[], output)
+}
+
+/// Writes a hotcache with file lengths for auxiliary files bundled in the split.
+/// Auxiliary file contents are loaded on demand.
+pub fn write_hotcache_with_extra_files<D: Directory>(
+    directory: D,
+    extra_files: &[PathBuf],
+    output: &mut dyn io::Write,
+) -> tantivy::Result<()> {
     // We use the caching directory here in order to defensively ensure that
     // the content of the directory that will be written in the hotcache is precisely
     // the same that was read on the first pass.
@@ -519,7 +529,8 @@ pub fn write_hotcache<D: Directory>(
             .or_default()
             .insert(read_operation.offset..read_operation.offset + read_operation.num_bytes);
     }
-    let index_files = list_index_files(&index)?;
+    let mut index_files = list_index_files(&index)?;
+    index_files.extend(extra_files.iter().cloned());
     for file_path in index_files {
         let file_slice_res = debug_proxy_directory.open_read(&file_path);
         if let Err(tantivy::directory::error::OpenReadError::FileDoesNotExist(_)) = file_slice_res {

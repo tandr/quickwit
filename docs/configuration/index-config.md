@@ -92,11 +92,14 @@ The doc mapping defines how a document and the fields it contains are stored and
 | `mode`        | Defines how quickwit should handle document fields that are not present in the `field_mappings`. In particular, the "dynamic" mode makes it possible to use quickwit in a schemaless manner. (See [mode](#mode)) | `dynamic`
 | `dynamic_mapping` | This parameter is only allowed when `mode` is set to `dynamic`. It then defines whether dynamically mapped fields should be indexed, stored, etc.  | (See [mode](#mode))
 | `tag_fields` | Collection of fields* explicitly defined in `field_mappings` whose values will be stored as part of the `tags` metadata. Allowed types are: `text` (with raw tokenizer), `i64` and `u64`. [Learn more about tags](../overview/concepts/querying.md#tag-pruning). | `[]` |
+| `term_bloom_fields` | Up to 16 explicitly mapped, indexed `text` or `array<text>` fields whose exact terms can prune split searches. | `[]` |
 | `store_source` | Whether or not the original JSON document is stored or not in the index.   | `false` |
 | `timestamp_field`      | Timestamp field* used for sharding documents in splits. The field has to be of type `datetime`. [Learn more about time sharding](./../overview/architecture.md).  | `None` |
 | `partition_key`   |  If set, quickwit will route documents into different splits depending on the field name declared as the `partition_key`. | `null` |
 | `max_num_partitions`  | Limits the number of splits created through partitioning. (See [Partitioning](../overview/concepts/querying.md#partitioning))  |    `200` |
 | `index_field_presence` | `exists` queries are enabled automatically for fast fields. To enable it for all other fields set this parameter to `true`. Enabling it can have a significant CPU-cost on indexing.  |  false |
+
+A new single-segment split can store an optional filter for each configured field, at about 12 bits per distinct term plus framing and page checksums. The builder omits filters above 256 MiB per field or 512 MiB of filter data per split. Search can use the filters for mandatory exact terms and simple exact-term alternatives when every alternative is covered. It uses the regular search path for filters it cannot use, including splits with embedded deletes. Changing this option does not add filters to existing splits.
 
 *: tags fields and timestamp field are expressed as a path from the root of the JSON object to the given field. If a field name contains a `.` character, it needs to be escaped with a `\` character.
 
@@ -135,8 +138,13 @@ fast:
 | `tokenizer` | Name of the `Tokenizer`. ([See tokenizers](#description-of-available-tokenizers)) for a list of available tokenizers.  | `default` |
 | `record`    | Describes the amount of information indexed, choices between `basic`, `freq` and `position` | `basic` |
 | `fieldnorms` | Whether to store fieldnorms for the field. Fieldnorms are required to calculate the BM25 Score of the document. | `false` |
+| `suffix_block_index` | Build a suffix block index for unscored literal wildcard searches such as `*example`. Applies to indexed `text` and `array<text>` fields. | `false` |
+| `substring_block_index` | Build a substring block index for unscored literal wildcard searches such as `*example*`. Applies to indexed `text` and `array<text>` fields. | `false` |
 | `output_format` | Optional [printf-style format](#printf-style-output-formats) for text returned in search results. | unchanged text |
 | `fast`     | Whether value is stored in a fast field. The fast field will contain the term ids and the dictionary. The default behaviour for `true` is to store the original text unchanged. The normalizers on the fast field is separately configured. It can be configured via `normalizer: lowercase`. ([See normalizers](#description-of-available-normalizers)) for a list of available normalizers. The codec of the fast field can be configured via `codec: plain` ([See fast field codecs](#description-of-available-fast-field-codecs)). | `false` |
+
+Suffix block indexes add data to newly packaged splits. Older splits and queries that exceed
+the suffix index read budget use ordinary dictionary traversal and return the same matches.
 
 ##### Description of available fast field codecs
 

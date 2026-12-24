@@ -271,6 +271,13 @@ fn convert_user_input_literal(
         zero_terms_query: crate::MatchAllOrNone::MatchNone,
     };
     let wildcard = delimiter == Delimiter::None && is_wildcard(&phrase);
+    // The grammar keeps escapes for bare wildcard symbols so they can be classified.
+    // Decode them before analysis of a literal. Quoted text is already decoded.
+    let phrase = if delimiter == Delimiter::None && !wildcard && phrase.contains('\\') {
+        phrase.replace(r"\*", "*").replace(r"\?", "?")
+    } else {
+        phrase
+    };
     let mut phrase_queries: Vec<QueryAst> = field_names
         .into_iter()
         .map(|field_name| {
