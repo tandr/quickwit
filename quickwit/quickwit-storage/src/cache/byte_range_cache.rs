@@ -211,6 +211,20 @@ impl FileByteRangeCache {
             .get_slice(byte_range)
     }
 
+    /// Drops this file's cached ranges across all handles and returns the bytes removed.
+    /// Only release a corresponding memory reservation once readers have dropped their slices.
+    pub fn clear(&self) -> u64 {
+        let mut state = self
+            .state
+            .lock()
+            .expect("file byte range cache mutex is poisoned");
+        state.blocks.clear();
+        let removed = std::mem::take(&mut state.num_bytes);
+        self.total_num_stored_bytes
+            .fetch_sub(removed, Ordering::Relaxed);
+        removed
+    }
+
     /// Stores the given slice in the cache.
     ///
     /// Returns the number of bytes added to the cache. It is lower than `byte_range.len()` when
@@ -240,8 +254,8 @@ impl FileByteRangeCache {
 /// once when opening a file, avoiding a path lookup and cross-file lock
 /// contention for each range read.
 ///
-/// Contrary to `MemorySizedCache`, it's able to answer subset of known ranges,
-/// does not have any eviction, and assumes an infinite capacity.
+/// Unlike `MemorySizedCache`, it can answer subsets of known ranges and has no automatic
+/// eviction. A caller can explicitly clear the ranges for one file.
 ///
 /// This cache assume immutable data: if you put a new slice and it overlap with
 /// cached data, the changes may or may not get recorded.
@@ -415,6 +429,24 @@ mod tests {
                 }
             })
             .1
+    }
+
+    #[test]
+    fn test_clear_only_one_file_across_handles() {
+        let cache = ByteRangeCache::with_infinite_capacity();
+        let postings = cache.get_file_cache(Path::new("segment.idx"));
+        let dict = cache.get_file_cache(Path::new("segment.term"));
+        let alias = cache.get_file_cache(Path::new("segment.idx"));
+        postings.put_slice(0..3, OwnedBytes::new(b"abc".to_vec()));
+        alias.put_slice(2..4, OwnedBytes::new(b"cd".to_vec()));
+        dict.put_slice(0..2, OwnedBytes::new(b"xy".to_vec()));
+        assert_eq!(postings.clear(), 4);
+        assert!(alias.get_slice(0..1).is_none());
+        assert_eq!(alias.clear(), 0);
+        assert_eq!(cache.get_num_bytes(), 2);
+        assert_eq!(dict.get_slice(0..2).unwrap().as_slice(), b"xy");
+        alias.put_slice(0..1, OwnedBytes::new(vec![1]));
+        assert_eq!(postings.clear(), 1);
     }
 
     #[test]

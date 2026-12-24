@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
@@ -37,8 +38,9 @@ use quickwit_proto::metastore::{
 use quickwit_proto::types::{NodeId, SplitId};
 use quickwit_query::get_quickwit_fastfield_normalizer_manager;
 use quickwit_query::query_ast::QueryAst;
-use tantivy::directory::{Advice, DirectoryClone, RamDirectory};
+use tantivy::directory::{Advice, DirectoryClone, RamDirectory, TerminatingWrite};
 use tantivy::index::SegmentId;
+use tantivy::merge_policy::NoMergePolicy;
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{DateTime, Directory, Index, IndexMeta, IndexWriter, SegmentReader};
 use tokio::runtime::Handle;
@@ -224,6 +226,28 @@ fn create_shadowing_meta_json_directory(index_meta: IndexMeta) -> anyhow::Result
     let ram_directory = RamDirectory::default();
     ram_directory.atomic_write(Path::new("meta.json"), union_index_meta_json.as_bytes())?;
     Ok(ram_directory)
+}
+
+/// Materialize the committed segment without decoding it. Read below ManagedDirectory
+/// so the copied bytes include Tantivy's file footers.
+fn copy_segment_files(
+    committed: &IndexMeta,
+    source: &UnionDirectory,
+    output: &ControlledDirectory,
+) -> anyhow::Result<()> {
+    for path in committed.list_segment_files() {
+        // The commit already wrote any new .del. Some listed components are optional.
+        if output.exists(&path)? || !source.exists(&path)? {
+            continue;
+        }
+        let input = source.open_read(&path)?;
+        let mut writer = output.open_write(&path)?;
+        for chunk in input.stream_file_chunks() {
+            writer.write_all(&chunk?)?;
+        }
+        writer.terminate()?;
+    }
+    Ok(())
 }
 
 fn merge_time_range(splits: &[SplitMetadata]) -> Option<RangeInclusive<DateTime>> {
@@ -485,7 +509,19 @@ impl MergeExecutor {
             let reader = merged_segment_reader
                 .fast_fields()
                 .date(timestamp_field_name)?;
-            Some(reader.min_value()..=reader.max_value())
+            if merged_segment_reader.has_deletes() {
+                // Column bounds include deleted rows, which would delay retention.
+                let _guard = ctx.protect_zone();
+                let (min, max) = merged_segment_reader
+                    .doc_ids_alive()
+                    .flat_map(|doc| reader.values_for_doc(doc))
+                    .minmax()
+                    .into_option()
+                    .context("no timestamp for live documents")?;
+                Some(min..=max)
+            } else {
+                Some(reader.min_value()..=reader.max_value())
+            }
         } else {
             None
         };
@@ -537,7 +573,7 @@ impl MergeExecutor {
         directory_stack.extend(split_directories);
         let union_directory = UnionDirectory::union_of(directory_stack);
         let union_index = open_index(
-            union_directory,
+            union_directory.clone(),
             self.doc_mapper.tokenizer_manager().tantivy_manager(),
         )?;
 
@@ -547,6 +583,8 @@ impl MergeExecutor {
         let mut index_writer: IndexWriter = union_index.writer_with_num_threads(1, 15_000_000)?;
         let num_delete_tasks = delete_tasks.len();
         if num_delete_tasks > 0 {
+            // Even a single segment can trigger automatic compaction after a large delete.
+            index_writer.set_merge_policy(Box::new(NoMergePolicy));
             let doc_mapper = doc_mapper_opt
                 .ok_or_else(|| anyhow!("doc mapper must be present if there are delete tasks"))?;
             for delete_task in delete_tasks {
@@ -570,21 +608,16 @@ impl MergeExecutor {
             index_writer.commit()?;
         }
 
-        let segment_ids: Vec<SegmentId> = union_index
-            .searchable_segment_metas()?
-            .into_iter()
-            .map(|segment_meta| segment_meta.id())
-            .collect();
-
-        // A merge is useless if there is no delete and only one segment.
-        if num_delete_tasks == 0 && segment_ids.len() <= 1 {
+        let committed = union_index.load_metas()?;
+        if committed.segments.len() <= 1 {
+            if num_delete_tasks > 0 {
+                // Keep the prior .del when a repeated query matched no live rows.
+                copy_segment_files(&committed, &union_directory, &output_directory)?;
+            }
             return Ok(output_directory);
         }
 
-        // If after deletion there is no longer any document, don't try to merge.
-        if num_delete_tasks != 0 && segment_ids.is_empty() {
-            return Ok(output_directory);
-        }
+        let segment_ids: Vec<SegmentId> = committed.segments.iter().map(|meta| meta.id()).collect();
 
         debug!(segment_ids=?segment_ids,"merging-segments");
         // TODO it would be nice if tantivy could let us run the merge in the current thread.
@@ -612,17 +645,26 @@ fn open_index<T: Into<Box<dyn Directory>>>(
 mod tests {
     use quickwit_actors::Universe;
     use quickwit_common::split_file;
+    use quickwit_directories::{
+        BundleDirectory, DebugProxyDirectory, HotDirectory, get_hotcache_from_split,
+    };
     use quickwit_metastore::{
         ListSplitsRequestExt, MetastoreServiceStreamSplitsExt, SplitMetadata, StageSplitsRequestExt,
     };
     use quickwit_proto::metastore::{
         DeleteQuery, ListSplitsRequest, PublishSplitsRequest, StageSplitsRequest,
     };
+    use quickwit_storage::{PutPayload, SplitPayloadBuilder};
     use serde_json::Value as JsonValue;
+    use tantivy::directory::FileSlice;
+    use tantivy::index::SegmentComponent;
     use tantivy::{Document, ReloadPolicy, TantivyDocument};
 
     use super::*;
-    use crate::merge_policy::{MergeOperation, MergeSource, MergeTask};
+    use crate::merge_policy::{
+        MergeOperation, MergePolicy, MergeSource, MergeTask, NopMergePolicy,
+    };
+    use crate::models::{PackagedSplitBatch, create_split_metadata};
     use crate::{TestSandbox, get_tantivy_directory_from_split_bundle};
 
     #[test]
@@ -910,6 +952,162 @@ mod tests {
             "packager should exit cleanly without panicking"
         );
         test_sandbox.assert_quit().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_packaged_deletes_survive_replacement_and_merge() -> anyhow::Result<()> {
+        let sandbox = TestSandbox::create(
+            "test-packaged-deletes",
+            r#"
+            field_mappings:
+              - {name: body, type: text}
+              - {name: ts, type: datetime, input_formats: [unix_timestamp], fast: true}
+            timestamp_field: ts
+            "#,
+            "",
+            &["body"],
+        )
+        .await?;
+        sandbox
+            .add_documents([
+                serde_json::json!({"body": "first", "ts": 1624928208}),
+                serde_json::json!({"body": "second", "ts": 1624928210}),
+                serde_json::json!({"body": "keep", "ts": 1624928209}),
+            ])
+            .await?;
+        sandbox
+            .add_documents([serde_json::json!({"body": "other", "ts": 1624928211})])
+            .await?;
+        let metastore = sandbox.metastore();
+        let mut splits = metastore
+            .list_splits(ListSplitsRequest::try_from_index_uid(sandbox.index_uid())?)
+            .await?
+            .collect_splits_metadata()
+            .await?;
+        splits.sort_by_key(|split| split.num_docs);
+        let mut split = splits.pop().unwrap();
+        let other = splits.pop().unwrap();
+        let load = async |meta: &SplitMetadata| -> anyhow::Result<_> {
+            let bytes = sandbox
+                .storage()
+                .get_all(Path::new(&split_file(meta.split_id())))
+                .await?;
+            Ok(BundleDirectory::open_split(FileSlice::new(Arc::new(
+                bytes,
+            )))?)
+        };
+        let mut directory = load(&split).await?;
+        let original = Index::open(directory.clone())?
+            .searchable_segment_metas()?
+            .remove(0);
+        assert!(!directory.exists(&original.relative_path(SegmentComponent::Delete))?);
+        let postings_path = original.relative_path(SegmentComponent::Postings);
+        let postings = directory.atomic_read(&postings_path)?;
+
+        let universe = sandbox.universe();
+        let (uploader, inbox) = universe.create_test_mailbox();
+        let (packager, _packager_handle) =
+            universe
+                .spawn_builder()
+                .spawn(Packager::new("test-packager", BTreeSet::new(), uploader));
+        let executor = MergeExecutor::new(
+            MergePipelineId {
+                node_id: sandbox.node_id(),
+                index_uid: sandbox.index_uid(),
+                source_id: sandbox.source_id(),
+            },
+            metastore.clone(),
+            sandbox.doc_mapper(),
+            IoControls::default(),
+            packager,
+            None,
+        );
+        let (mailbox, _executor_handle) = universe.spawn_builder().spawn(executor);
+        let run = async |operation, tantivy_dirs| -> anyhow::Result<_> {
+            mailbox
+                .ask(MergeScratch {
+                    merge_source: MergeSource::Operation(operation),
+                    tantivy_dirs,
+                    merge_scratch_directory: TempDirectory::for_test(),
+                    downloaded_splits_directory: TempDirectory::for_test(),
+                })
+                .await?;
+            let mut batch: PackagedSplitBatch = inbox.recv_typed_message().await?;
+            let packaged = batch.splits.pop().unwrap();
+            let payload = SplitPayloadBuilder::get_split_payload(
+                &packaged.split_files,
+                &packaged.serialized_split_fields,
+                None,
+                &packaged.hotcache_bytes,
+            )?;
+            let policy: Arc<dyn MergePolicy> = Arc::new(NopMergePolicy);
+            let metadata = create_split_metadata(
+                &policy,
+                None,
+                &packaged.split_attrs,
+                packaged.tags,
+                payload.footer_range.clone(),
+            );
+            let bytes = payload.read_all().await?;
+            let hotcache = get_hotcache_from_split(bytes.clone())?;
+            let bundle = BundleDirectory::open_split(FileSlice::new(Arc::new(bytes)))?;
+            let proxy = DebugProxyDirectory::wrap(bundle.clone());
+            let hot = HotDirectory::open(proxy.clone(), hotcache)?;
+            let hot_reader = Index::open(hot)?
+                .reader_builder()
+                .reload_policy(ReloadPolicy::Manual)
+                .try_into()?;
+            assert_eq!(hot_reader.searcher().num_docs(), metadata.num_docs as u64);
+            assert!(
+                !proxy
+                    .drain_read_operations()
+                    .any(|read| read.path.extension().is_some_and(|ext| ext == "del"))
+            );
+            Ok((metadata, bundle))
+        };
+        // Repeating the first delete must retain the existing bitmap even without a new .del.
+        for (opstamp, term, live_docs) in [(1, "first", 2), (2, "first", 2), (3, "second", 1)] {
+            metastore
+                .create_delete_task(DeleteQuery {
+                    index_uid: Some(sandbox.index_uid()),
+                    query_ast: quickwit_query::query_ast::qast_json_helper(term, &["body"]),
+                    ..Default::default()
+                })
+                .await?;
+            let old_id = split.split_id.clone();
+            let operation = MergeOperation::new_delete_and_merge_operation(split);
+            (split, directory) = run(operation, vec![Box::new(directory)]).await?;
+            assert_ne!(split.split_id, old_id);
+            assert_eq!(split.delete_opstamp, opstamp);
+            assert_eq!(split.num_docs, live_docs);
+            let last = if live_docs == 2 {
+                1624928210
+            } else {
+                1624928209
+            };
+            assert_eq!(split.time_range, Some(1624928209..=last));
+            assert_eq!(directory.atomic_read(&postings_path)?, postings);
+            let index = Index::open(directory.clone())?;
+            let meta = index.searchable_segment_metas()?.remove(0);
+            assert_eq!(meta.id(), original.id());
+            assert!(directory.exists(&meta.relative_path(SegmentComponent::Delete))?);
+            let reader = SegmentReader::open(&index.searchable_segments()?.remove(0))?;
+            assert_eq!(reader.max_doc(), 3);
+            assert_eq!(
+                reader.doc_ids_alive().collect_vec(),
+                (3 - live_docs as u32..3).collect_vec()
+            );
+        }
+        let dirs: Vec<Box<dyn Directory>> =
+            vec![Box::new(directory), Box::new(load(&other).await?)];
+        let operation = MergeOperation::new_merge_operation(vec![split, other]);
+        let (merged, bundle) = run(operation, dirs).await?;
+        assert_eq!(merged.num_docs, 2);
+        let segment = Index::open(bundle)?.searchable_segment_metas()?.remove(0);
+        assert_eq!(segment.max_doc(), 2);
+        assert!(!segment.has_deletes());
+        sandbox.assert_quit().await;
         Ok(())
     }
 

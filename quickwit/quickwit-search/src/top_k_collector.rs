@@ -585,8 +585,9 @@ impl<
     }
 
     #[inline]
-    fn collect_top_k(&mut self, _doc_id: DocId, _score: Score) {
-        panic!("Internal Error: This collector does not support collect_top_k");
+    fn collect_top_k(&mut self, doc_id: DocId, _score: Score) {
+        // Tantivy delivers live documents individually when a segment has deletions.
+        self.collect_top_k_block(&[doc_id]);
     }
 
     fn get_top_k(&self) -> Vec<PartialHit> {

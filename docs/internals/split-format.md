@@ -12,6 +12,12 @@ It contains the field name, type and capabilities.
 - a versioned protobuf entry named `split_recovery_metadata` containing the immutable split
   metadata and direct lineage needed to reconstruct its metastore record.
 
+A single-segment split with partial deletes keeps its segment ID and unchanged
+Tantivy components. Its `meta.json` names the current native `.del` file, a bitmap
+of live document IDs. The footer hotcache includes the bitmap so a remote reader
+can open the segment without another request. Clean splits have no bitmap.
+The replacement has a new split ID and reports the live document count.
+
 The split file data layout looks like this:
 - concatenation all of the files in the split
 - a footer

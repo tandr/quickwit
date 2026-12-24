@@ -22,6 +22,7 @@ use futures::future::try_join_all;
 use itertools::{Either, Itertools};
 use quickwit_common::pretty::PrettySample;
 use quickwit_config::build_doc_mapper;
+use quickwit_directories::MemoryReserver;
 use quickwit_metastore::{ListSplitsRequestExt, MetastoreServiceStreamSplitsExt, SplitMetadata};
 use quickwit_metrics::HistogramTimer;
 use quickwit_proto::metastore::{ListSplitsRequest, MetastoreService, MetastoreServiceClient};
@@ -30,9 +31,13 @@ use quickwit_proto::search::{
     SplitIdAndFooterOffsets, SplitSearchError,
 };
 use quickwit_proto::types::IndexUid;
-use quickwit_storage::{ByteRangeCache, Storage};
-use tantivy::schema::{Field, FieldType};
-use tantivy::{ReloadPolicy, Term};
+use quickwit_storage::{ByteRangeCache, FileByteRangeCache, Storage};
+use tantivy::fastfield::AliveBitSet;
+use tantivy::index::SegmentComponent;
+use tantivy::postings::TermInfo;
+use tantivy::schema::{Field, FieldType, IndexRecordOption};
+use tantivy::termdict::{TermDictionary, TermStreamer};
+use tantivy::{InvertedIndexReader, ReloadPolicy, SegmentReader, Term};
 use tracing::{debug, error, info, instrument};
 
 use crate::cost::compute_split_query_cost;
@@ -40,6 +45,7 @@ use crate::leaf::open_index_with_caches;
 use crate::metrics::{LEAF_LIST_TERMS_SPLITS_TOTAL, LEAF_SEARCH_SPLIT_DURATION_SECS};
 use crate::search_job_placer::group_jobs_by_index_id;
 use crate::search_permit_provider::{SearchPermit, compute_initial_memory_allocation};
+use crate::split_warmup_memory::SplitWarmupMemory;
 use crate::{ClusterClient, SearchError, SearchJob, SearcherContext, resolve_index_patterns};
 
 /// Performs a distributed list terms.
@@ -222,13 +228,14 @@ async fn leaf_list_terms_single_split(
     search_permit: &SearchPermit,
 ) -> crate::Result<LeafListTermsResponse> {
     let cache = ByteRangeCache::with_infinite_capacity();
+    let memory = search_permit.warmup_memory();
     let (index, hot_directory) = open_index_with_caches(
         searcher_context,
         storage,
         &split,
         None,
-        Some(cache),
-        Some(search_permit.warmup_memory()),
+        Some(cache.clone()),
+        Some(memory.clone()),
     )
     .await?;
     // Listing terms cannot download more than the index, so we do not need to reserve more.
@@ -249,62 +256,10 @@ async fn leaf_list_terms_single_split(
             )
         })?;
 
-    let field_type = split_schema.get_field_entry(field).field_type();
-    let start_term: Option<Term> = search_request
-        .start_key
-        .as_ref()
-        .map(|data| term_from_data(field, field_type, data));
-    let end_term: Option<Term> = search_request
-        .end_key
-        .as_ref()
-        .map(|data| term_from_data(field, field_type, data));
-
     let mut segment_results = Vec::new();
-    for segment_reader in searcher.segment_readers() {
-        let inverted_index = segment_reader.inverted_index(field)?.clone();
-        let dict = inverted_index.terms();
-        dict.file_slice_for_range(
-            (
-                start_term
-                    .as_ref()
-                    .map(Term::serialized_value_bytes)
-                    .map(Bound::Included)
-                    .unwrap_or(Bound::Unbounded),
-                end_term
-                    .as_ref()
-                    .map(Term::serialized_value_bytes)
-                    .map(Bound::Excluded)
-                    .unwrap_or(Bound::Unbounded),
-            ),
-            search_request.max_hits,
-        )
-        .read_bytes_async()
-        .await
-        // Converted directly, so that running out of warmup memory gives
-        // `SearchError::OutOfWarmupMemory`.
-        .map_err(|io_error| {
-            SearchError::from(io_error).with_context("failed to load sstable range")
-        })?;
-
-        let mut range = dict.range();
-        if let Some(limit) = search_request.max_hits {
-            range = range.limit(limit);
-        }
-        if let Some(start_term) = &start_term {
-            range = range.ge(start_term.serialized_value_bytes())
-        }
-        if let Some(end_term) = &end_term {
-            range = range.lt(end_term.serialized_value_bytes())
-        }
-        let mut stream = range.into_stream().map_err(|io_error| {
-            SearchError::from(io_error).with_context("failed to create stream over sstable")
-        })?;
-        let mut segment_result: Vec<Vec<u8>> =
-            Vec::with_capacity(search_request.max_hits.unwrap_or(0) as usize);
-        while stream.advance() {
-            segment_result.push(term_to_data(field, field_type, stream.key()));
-        }
-        segment_results.push(segment_result);
+    for segment in searcher.segment_readers() {
+        segment_results
+            .push(list_segment_terms(segment, field, search_request, &cache, &memory).await?);
     }
 
     let merged_iter = segment_results.into_iter().kmerge().dedup();
@@ -320,6 +275,168 @@ async fn leaf_list_terms_single_split(
         num_attempted_splits: 1,
         failed_splits: Vec::new(),
     })
+}
+
+const TERM_PAGE_SIZE: u64 = 512;
+const POSTINGS_BATCH_BYTES: u64 = 1024 * 1024;
+
+async fn list_segment_terms(
+    segment: &SegmentReader,
+    field: Field,
+    request: &ListTermsRequest,
+    cache: &ByteRangeCache,
+    memory: &SplitWarmupMemory,
+) -> crate::Result<Vec<Vec<u8>>> {
+    let field_type = segment.schema().get_field_entry(field).field_type();
+    let inverted_index = segment.inverted_index(field)?;
+    let dict = inverted_index.terms();
+    let limit = request
+        .max_hits
+        .unwrap_or(u64::MAX)
+        .min(dict.num_terms() as u64);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut terms = Vec::new();
+    let end = request.end_key.as_deref();
+    let mut start = request
+        .start_key
+        .as_deref()
+        .map_or(Bound::Unbounded, Bound::Included);
+    let Some(alive) = segment.alive_bitset() else {
+        let mut stream = term_stream(dict, start, end, limit).await?;
+        while (terms.len() as u64) < limit && stream.advance() {
+            terms.push(term_to_data(field, field_type, stream.key()));
+        }
+        return Ok(terms);
+    };
+    let path = segment
+        .index()
+        .searchable_segment_metas()?
+        .into_iter()
+        .find(|meta| meta.id() == segment.segment_id())
+        .context("missing segment metadata for postings")?
+        .relative_path(SegmentComponent::Postings);
+    let filter = LiveTermFilter {
+        index: &inverted_index,
+        alive,
+        deleted: segment.num_deleted_docs(),
+        postings_cache: cache.get_file_cache(&path),
+        memory,
+    };
+    let mut page_size = limit.min(TERM_PAGE_SIZE);
+    let mut page = Vec::new();
+    let mut last_key = Vec::new();
+    while (terms.len() as u64) < limit {
+        let mut stream = term_stream(dict, start, end, page_size).await?;
+        // The SSTable limit is a read hint. Bound candidate metadata even on unlimited requests.
+        page.clear();
+        while (page.len() as u64) < page_size && stream.advance() {
+            page.push((
+                term_from_data(field, field_type, stream.key()),
+                stream.value().clone(),
+            ));
+        }
+        filter.append_live_terms(&page, &mut terms, limit).await?;
+        if (page.len() as u64) < page_size {
+            break;
+        }
+        last_key.clear();
+        last_key.extend_from_slice(stream.key());
+        start = Bound::Excluded(&last_key);
+        page_size = (2 * page_size).min(TERM_PAGE_SIZE);
+    }
+    Ok(terms)
+}
+
+async fn term_stream<'a>(
+    dict: &'a TermDictionary,
+    start: Bound<&[u8]>,
+    end: Option<&[u8]>,
+    limit: u64,
+) -> crate::Result<TermStreamer<'a>> {
+    let range = dict.range().limit(limit);
+    let mut range = match start {
+        Bound::Included(key) => range.ge(key),
+        Bound::Excluded(key) => range.gt(key),
+        Bound::Unbounded => range,
+    };
+    if let Some(key) = end {
+        range = range.lt(key);
+    }
+    range
+        .into_stream_async()
+        .await
+        .map_err(|error| SearchError::from(error).with_context("failed to load sstable range"))
+}
+
+struct LiveTermFilter<'a> {
+    index: &'a InvertedIndexReader,
+    alive: &'a AliveBitSet,
+    deleted: u32,
+    postings_cache: FileByteRangeCache,
+    memory: &'a SplitWarmupMemory,
+}
+
+impl LiveTermFilter<'_> {
+    #[allow(deprecated)]
+    async fn append_live_terms(
+        &self,
+        mut pending: &[(Term, TermInfo)],
+        terms: &mut Vec<Vec<u8>>,
+        limit: u64,
+    ) -> crate::Result<()> {
+        while let Some((term, info)) = pending.first() {
+            if terms.len() as u64 == limit {
+                break;
+            }
+            if info.doc_freq > self.deleted {
+                terms.push(term.serialized_term());
+                pending = &pending[1..];
+                continue;
+            }
+            // Coalesce adjacent candidates only. A single posting list is indivisible.
+            let budget = self.memory.remaining_capacity().min(POSTINGS_BATCH_BYTES);
+            let count = pending
+                .iter()
+                .take_while(|(_, next)| {
+                    next.doc_freq <= self.deleted
+                        && (next.postings_range.end - info.postings_range.start) as u64 <= budget
+                })
+                .count()
+                .max(1);
+            let (batch, rest) = pending.split_at(count);
+            let bounds = (Bound::Included(term), Bound::Included(&batch[count - 1].0));
+            self.index.warm_postings_range(bounds, None, false).await?;
+            for (candidate, info) in batch {
+                if terms.len() as u64 == limit {
+                    break;
+                }
+                if has_live_posting(self.index, info, self.alive)? {
+                    terms.push(candidate.serialized_term());
+                }
+            }
+            // This private split cache reads a single field. No postings survive this batch.
+            self.memory.release_memory(self.postings_cache.clear());
+            pending = rest;
+        }
+        Ok(())
+    }
+}
+
+fn has_live_posting(
+    index: &InvertedIndexReader,
+    info: &TermInfo,
+    alive: &AliveBitSet,
+) -> crate::Result<bool> {
+    let mut postings = index.read_block_postings_from_terminfo(info, IndexRecordOption::Basic)?;
+    while !postings.docs().is_empty() {
+        if postings.docs().iter().any(|&doc| alive.is_alive(doc)) {
+            return Ok(true);
+        }
+        postings.advance();
+    }
+    Ok(false)
 }
 
 fn term_from_data(field: Field, field_type: &FieldType, data: &[u8]) -> Term {
@@ -448,4 +565,109 @@ pub async fn leaf_list_terms(
     };
 
     Ok(merged_search_response)
+}
+
+#[cfg(test)]
+mod tests {
+    use quickwit_directories::{
+        CachingDirectory, DebugProxyDirectory, HotDirectory, write_hotcache,
+    };
+    use quickwit_storage::OwnedBytes;
+    use tantivy::directory::RamDirectory;
+    use tantivy::indexer::NoMergePolicy;
+    use tantivy::schema::{Schema, TEXT};
+    use tantivy::{Index, doc};
+
+    use super::*;
+    use crate::warmup_memory::GlobalWarmupMemory;
+
+    #[tokio::test]
+    async fn test_masked_list_terms_bounds_postings_memory() -> anyhow::Result<()> {
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("body", TEXT);
+        let directory = RamDirectory::create();
+        let index = Index::create(directory.clone(), schema.build(), Default::default())?;
+        let mut writer = index.writer_with_num_threads(1, 15_000_000)?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        let removed = (0..1200).map(|i| format!("term{i:04}")).join(" ");
+        writer.add_document(doc!(field => format!("{removed} shared")))?;
+        writer.add_document(doc!(field => "shared survivor"))?;
+        writer.commit()?;
+        writer.delete_term(Term::from_field_text(field, "term0000"));
+        writer.commit()?;
+        writer.wait_merging_threads()?;
+
+        let mut hotcache = Vec::new();
+        write_hotcache(directory.clone(), &mut hotcache)?;
+        let reads = DebugProxyDirectory::wrap(directory);
+        let cache = ByteRangeCache::with_infinite_capacity();
+        let global = GlobalWarmupMemory::with_limits_and_free_callback(
+            ByteSize::mb(1),
+            ByteSize::mb(1),
+            || {},
+        );
+        let memory = Arc::new(SplitWarmupMemory::new(global.try_allocate(0).unwrap()));
+        let caching = CachingDirectory::new(Arc::new(reads.clone()), cache.clone())
+            .with_memory_reserver(memory.clone());
+        let index = Index::open(HotDirectory::open(caching, OwnedBytes::new(hotcache))?)?;
+        let searcher = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?
+            .searcher();
+        let segment = searcher.segment_reader(0);
+        let field_type = segment.schema().get_field_entry(field).field_type();
+        let inverted_index = segment.inverted_index(field)?;
+        let mut stream = inverted_index.terms().range().into_stream_async().await?;
+        let mut candidate_bytes = 0;
+        while stream.advance() {
+            if stream.value().doc_freq == 1 {
+                candidate_bytes += stream.value().postings_range.len();
+            }
+        }
+        drop(stream);
+        let dict_bytes = cache.get_num_bytes();
+        assert!(dict_bytes > 0);
+        assert!(candidate_bytes > 64);
+        // Leave room for 64 bytes of postings beyond the dictionary, across all pages.
+        let _other_reads = memory
+            .reserve_memory(memory.remaining_capacity() - 64)
+            .await?;
+        reads.drain_read_operations().for_each(drop);
+        let request = ListTermsRequest {
+            field: "body".to_string(),
+            ..Default::default()
+        };
+        let terms = list_segment_terms(segment, field, &request, &cache, &memory).await?;
+        assert_eq!(
+            terms,
+            [
+                term_to_data(field, field_type, b"shared"),
+                term_to_data(field, field_type, b"survivor")
+            ]
+        );
+        let sizes: Vec<_> = reads
+            .drain_read_operations()
+            .filter(|op| op.path.extension().unwrap() == "idx")
+            .map(|op| op.num_bytes)
+            .collect();
+        assert!(sizes.iter().all(|&size| size <= 64));
+        assert_eq!(sizes.iter().sum::<usize>(), candidate_bytes);
+        assert_eq!(cache.get_num_bytes(), dict_bytes);
+        assert_eq!(memory.remaining_capacity(), 64);
+        let _last_bytes = memory.reserve_memory(64).await?;
+        let shared_only = ListTermsRequest {
+            end_key: Some(b"survivor".to_vec()),
+            ..request.clone()
+        };
+        let terms = list_segment_terms(segment, field, &shared_only, &cache, &memory).await?;
+        assert_eq!(terms, [term_to_data(field, field_type, b"shared")]);
+        assert_eq!(reads.drain_read_operations().count(), 0);
+        let error = list_segment_terms(segment, field, &request, &cache, &memory)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SearchError::OutOfWarmupMemory(_)));
+        assert_eq!(reads.drain_read_operations().count(), 0);
+        Ok(())
+    }
 }

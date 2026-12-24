@@ -454,6 +454,15 @@ mod tests {
             .find(|split| split.split_state == SplitState::Published)
             .unwrap();
         assert_eq!(published_split.split_metadata.delete_opstamp, 1);
+        assert_eq!(published_split.split_metadata.num_docs, 2);
+        let retired = splits
+            .iter()
+            .find(|split| split.split_state == SplitState::MarkedForDeletion)
+            .unwrap();
+        assert_ne!(
+            published_split.split_metadata.split_id,
+            retired.split_metadata.split_id
+        );
         test_sandbox.assert_quit().await;
         Ok(())
     }

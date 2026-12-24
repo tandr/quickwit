@@ -69,6 +69,12 @@ impl SplitWarmupMemory {
         }
     }
 
+    /// Space left under this split's limit. Reads must still reserve memory before downloading.
+    pub fn remaining_capacity(&self) -> u64 {
+        let state = self.lock_state();
+        state.reservation.max_num_bytes() - state.in_use
+    }
+
     /// Bytes currently reserved.
     #[cfg(test)]
     pub fn reserved_num_bytes(&self) -> u64 {

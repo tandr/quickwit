@@ -34,8 +34,11 @@ use tantivy::aggregation::{
 use tantivy::collector::{Collector, SegmentCollector};
 use tantivy::columnar::{ColumnType, MonotonicallyMappableToU64};
 use tantivy::fastfield::Column;
+use tantivy::query::Weight;
 use tantivy::tokenizer::TokenizerManager;
-use tantivy::{DateTime, DocId, Score, SegmentOrdinal, SegmentReader, TantivyError};
+use tantivy::{
+    COLLECT_BLOCK_BUFFER_LEN, DateTime, DocId, Score, SegmentOrdinal, SegmentReader, TantivyError,
+};
 
 use crate::calculated_fields::{parse_calculated_fields, resolve_fast_field_names};
 use crate::find_trace_ids_collector::{FindTraceIdsCollector, FindTraceIdsSegmentCollector, Span};
@@ -773,6 +776,40 @@ impl Collector for QuickwitCollector {
     type Child = QuickwitSegmentCollector;
     type Fruit = LeafSearchResponse;
 
+    fn collect_segment(
+        &self,
+        weight: &dyn Weight,
+        segment_ord: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<tantivy::Result<LeafSearchResponse>> {
+        let mut segment = self.for_segment(segment_ord, reader)?;
+        let alive = reader.alive_bitset();
+        if self.requires_scoring() {
+            weight.for_each(reader, &mut |doc, score| {
+                if alive.is_none_or(|mask| mask.is_alive(doc)) {
+                    segment.collect(doc, score);
+                }
+            })?;
+        } else if let Some(mask) = alive {
+            // Tantivy's default collector switches to per-hit collection on masked segments.
+            // Keep the order and block size expected by fast-field sorting and aggregations.
+            let mut live_docs = [0; COLLECT_BLOCK_BUFFER_LEN];
+            weight.for_each_no_score(reader, &mut |docs| {
+                let mut len = 0;
+                for &doc in docs {
+                    live_docs[len] = doc;
+                    len += usize::from(mask.is_alive(doc));
+                }
+                if len > 0 {
+                    segment.collect_block(&live_docs[..len]);
+                }
+            })?;
+        } else {
+            weight.for_each_no_score(reader, &mut |docs| segment.collect_block(docs))?;
+        }
+        Ok(segment.harvest())
+    }
+
     fn for_segment(
         &self,
         segment_ord: SegmentOrdinal,
@@ -1494,6 +1531,67 @@ mod tests {
         index_writer.commit().unwrap();
 
         index
+    }
+
+    #[test]
+    fn test_masked_block_collection_matches_tantivy() -> anyhow::Result<()> {
+        use tantivy::indexer::NoMergePolicy;
+        use tantivy::query::{AllQuery, Query, TermQuery};
+        use tantivy::schema::{FAST, IndexRecordOption, STRING, Schema};
+        use tantivy::{COLLECT_BLOCK_BUFFER_LEN, Index, Term, doc};
+
+        let mut schema = Schema::builder();
+        let rank = schema.add_u64_field("rank", FAST);
+        let group = schema.add_text_field("group", STRING);
+        let tag = schema.add_text_field("tag", STRING);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000)?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        let block = COLLECT_BLOCK_BUFFER_LEN;
+        // One deleted block, a mixed block, a full live block and a partial tail.
+        for i in 0..3 * block + 5 {
+            let deleted = i < block || i == block + 1 || i == 3 * block;
+            writer.add_document(doc!(
+                rank => i as u64,
+                group => if deleted { "remove" } else { "keep" },
+                tag => if i % 2 == 0 { "even" } else { "odd" },
+            ))?;
+        }
+        writer.commit()?;
+        writer.delete_term(Term::from_field_text(group, "remove"));
+        writer.commit()?;
+        writer.wait_merging_threads()?;
+        let searcher = index.reader()?.searcher();
+        assert_eq!(
+            searcher.segment_reader(0).num_deleted_docs() as usize,
+            block + 2
+        );
+        let even = TermQuery::new(Term::from_field_text(tag, "even"), IndexRecordOption::Basic);
+        let agg = r#"{"total":{"sum":{"field":"rank"}}}"#;
+        // The sum's internal compensation can be either +0 or -0 across collection paths.
+        let finalize = |response: &mut LeafSearchResponse| {
+            let bytes = response.intermediate_aggregation_result.take().unwrap();
+            let intermediate: IntermediateAggregationResults =
+                postcard::from_bytes(&bytes).unwrap();
+            intermediate
+                .into_final_result(serde_json::from_str(agg).unwrap(), Default::default())
+                .unwrap()
+        };
+        for query in [&AllQuery as &dyn Query, &even] {
+            for sort in ["", "-rank", "_score"] {
+                let mut request = make_request(10, sort);
+                request.aggregation_request = Some(agg.to_string());
+                let collector =
+                    super::make_collector_for_split("masked".into(), &request, Default::default())?;
+                // Option delegates segment setup but uses Tantivy's default per-hit filtering.
+                let mut reference = searcher.search(query, &Some(collector.clone()))?.unwrap();
+                let mut result = searcher.search(query, &collector)?;
+                assert_eq!(finalize(&mut result), finalize(&mut reference));
+                assert_eq!(result, reference, "query={query:?} sort={sort}");
+                assert_eq!(result.partial_hits.len(), 10);
+            }
+        }
+        Ok(())
     }
 
     #[test]

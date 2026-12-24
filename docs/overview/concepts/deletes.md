@@ -3,7 +3,14 @@ title: Deletes
 sidebar_position: 3
 ---
 
-Quickwit supports deletes thanks to the [delete API](../../reference/rest-api.md#delete-api). It's important to note that this feature is mainly intended to comply with GDPR (General Data Protection Regulation) and should be used parsimoniously as deletes are expensive: typically a few queries per hour or day is recommended.
+Quickwit supports deleting documents from search results through the [delete API](../../reference/rest-api.md#delete-api).
+
+**A delete does not guarantee physical erasure.** For a partial delete, Quickwit publishes
+a replacement split with a bitmap that excludes deleted documents from search results.
+The replacement still contains their stored data and indexed terms. A later merge can
+drop these documents, but mature splits may never merge. The old split is marked for
+deletion and remains in storage until garbage collection. If every document matches,
+Quickwit retires the split without publishing a replacement.
 
 ## Delete tasks
 

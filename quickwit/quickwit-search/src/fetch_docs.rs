@@ -197,8 +197,19 @@ async fn fetch_docs_in_split(
         let moved_doc_mapper = doc_mapper.clone();
         let fields_snippet_generator_opt_clone = fields_snippet_generator_opt.clone();
         async move {
+            // Direct store reads bypass Tantivy's live-document filtering.
+            let addr = global_doc_addr.doc_addr;
+            let segment = moved_searcher
+                .segment_readers()
+                .get(addr.segment_ord as usize)
+                .context("invalid segment ordinal")?;
+            anyhow::ensure!(addr.doc_id < segment.max_doc(), "invalid document ID");
+            anyhow::ensure!(
+                !segment.is_deleted(addr.doc_id),
+                "cannot fetch a deleted document"
+            );
             let doc: TantivyDocument = moved_searcher
-                .doc_async(global_doc_addr.doc_addr)
+                .doc_async(addr)
                 .await
                 .context("searcher-doc-async")?;
 

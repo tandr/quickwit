@@ -23,3 +23,11 @@ A search request on one split typically works in phases
 - download all of the data of required for the query phase on the split
 - performing the query_search_phase
 - if required, performing the fetch_docs_phase.
+
+## Splits with deleted documents
+
+A replacement split has its own split ID and reports the live document count.
+Tantivy applies the segment's deletion bitmap when counting or collecting hits,
+including hits from cached predicates. A stored document address can still point
+to a deleted row, so leaf fetches reject those addresses. Term listings check
+postings on segments with deletions and apply the result limit to live terms.

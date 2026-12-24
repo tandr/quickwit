@@ -2243,6 +2243,165 @@ fn collect_str_terms(response: LeafListTermsResponse) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn test_native_deletes_in_split() -> anyhow::Result<()> {
+    use quickwit_directories::write_hotcache;
+    use quickwit_storage::{PutPayload, RamStorageBuilder, SplitPayloadBuilder};
+    use tantivy::Index;
+    use tantivy::directory::{Directory, RamDirectory};
+    use tantivy::indexer::NoMergePolicy;
+
+    let mapper: Arc<DocMapper> = Arc::new(serde_json::from_value(json!({
+        "field_mappings": [
+            {"name": "body", "type": "text"},
+            {"name": "rank", "type": "u64", "fast": true, "indexed": false}
+        ]
+    }))?);
+    let directory = RamDirectory::create();
+    let mut index = Index::create(directory.clone(), mapper.schema(), Default::default())?;
+    index.set_tokenizers(mapper.tokenizer_manager().tantivy_manager().clone());
+    let mut writer = index.writer_with_num_threads(1, 15_000_000)?;
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    for (rank, body) in [(1, "aaa bbb ccc common removed"), (2, "common live")] {
+        let input = json!({"body": body, "rank": rank});
+        let (_, doc) = mapper.doc_from_json_obj(input.as_object().unwrap().clone(), 0)?;
+        writer.add_document(doc)?;
+    }
+    writer.commit()?;
+    writer.delete_term(Term::from_field_text(
+        index.schema().get_field("body")?,
+        "removed",
+    ));
+    writer.commit()?;
+    writer.wait_merging_threads()?;
+    let segment = index.reader()?.searcher().segment_reader(0).clone();
+    assert_eq!(segment.num_deleted_docs(), 1);
+    assert!(segment.is_deleted(0));
+
+    let mut hotcache = Vec::new();
+    write_hotcache(directory.clone(), &mut hotcache)?;
+    let mut builder = SplitPayloadBuilder::default();
+    for file in index.directory().list_managed_files() {
+        builder.add_payload(
+            file.to_str().unwrap().to_string(),
+            Box::new(directory.atomic_read(&file)?),
+        );
+    }
+    let payload = builder.finalize(&hotcache)?;
+    let split = SplitIdAndFooterOffsets {
+        split_id: "masked".to_string(),
+        split_footer_start: payload.footer_range.start,
+        split_footer_end: payload.footer_range.end,
+        num_docs: u64::from(segment.num_docs()),
+        ..Default::default()
+    };
+    let storage = Arc::new(
+        RamStorageBuilder::default()
+            .put("masked.split", payload.read_all().await?.as_slice())
+            .build(),
+    );
+    let ctx = Arc::new(SearcherContext::for_test());
+    let splits = vec![split];
+    for (query, expected) in [
+        ("*", 1),
+        ("common", 1),
+        ("removed", 0),
+        ("*omm*", 1),
+        ("*mov*", 0),
+        ("rank:[1 TO 2]", 1),
+        ("rank:[1 TO 1]", 0),
+    ] {
+        let query_ast = qast_json_helper(query, &["body"]);
+        for max_hits in [0, 2] {
+            let request = SearchRequest {
+                query_ast: query_ast.clone(),
+                max_hits,
+                count_hits: CountHits::CountAll.into(),
+                sort_fields: vec![SortField {
+                    field_name: "rank".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let response = single_doc_mapping_leaf_search(
+                ctx.clone(),
+                Arc::new(request),
+                storage.clone(),
+                splits.clone(),
+                mapper.clone(),
+            )
+            .await?;
+            assert!(
+                response.failed_splits.is_empty(),
+                "{:?}",
+                response.failed_splits
+            );
+            assert_eq!(response.num_hits, expected, "{query}");
+            if max_hits == 0 && query == "*omm*" {
+                // The next request uses the same predicate with a different hit limit.
+                assert!(
+                    ctx.predicate_cache
+                        .get("masked".to_string(), query_ast.clone())
+                        .await
+                        .is_some()
+                );
+            }
+            assert_eq!(
+                response.partial_hits.len() as u64,
+                expected.min(max_hits),
+                "{query}"
+            );
+            if let Some(hit) = response.partial_hits.first() {
+                assert_eq!(hit.doc_id, 1, "{query}");
+            }
+        }
+    }
+
+    for (max_hits, end_key, expected) in [
+        (Some(0), None, vec![]),
+        (Some(1), None, vec!["common"]),
+        (Some(1), Some(b"common".to_vec()), vec![]),
+        (None, None, vec!["common", "live"]),
+    ] {
+        let request = ListTermsRequest {
+            field: "body".to_string(),
+            max_hits,
+            end_key,
+            ..Default::default()
+        };
+        let response = leaf_list_terms(ctx.clone(), &request, storage.clone(), &splits).await?;
+        assert!(
+            response.failed_splits.is_empty(),
+            "{:?}",
+            response.failed_splits
+        );
+        assert_eq!(collect_str_terms(response), expected);
+    }
+
+    for doc_id in [1, 0] {
+        let hit = PartialHit {
+            split_id: "masked".to_string(),
+            doc_id,
+            ..Default::default()
+        };
+        let result = fetch_docs(
+            ctx.clone(),
+            vec![hit],
+            storage.clone(),
+            &splits,
+            mapper.clone(),
+            None,
+        )
+        .await;
+        if doc_id == 1 {
+            assert_eq!(result?.hits.len(), 1);
+        } else {
+            assert!(format!("{:#}", result.unwrap_err()).contains("deleted document"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_single_node_list_terms() -> anyhow::Result<()> {
     let doc_mapping_yaml = r#"
             field_mappings:
