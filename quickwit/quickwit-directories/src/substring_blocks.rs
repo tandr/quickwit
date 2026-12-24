@@ -22,8 +22,9 @@ use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
 
+use futures::StreamExt;
 use futures::future::{BoxFuture, join_all, try_join_all};
-use tantivy::directory::FileSlice;
+use tantivy::directory::{FileHandle, FileSlice, OwnedBytes};
 use tantivy::index::SegmentId;
 use tantivy::schema::Field;
 use tantivy_common::HasLen;
@@ -132,9 +133,24 @@ fn plane_ranges(
         .collect()
 }
 
+async fn read_range(file: &FileSlice, range: Range<usize>) -> io::Result<OwnedBytes> {
+    let expected_len = range.len();
+    // Speculative bytes should never occupy the ordinary warmup cache or its reservation.
+    let mut stream = file.stream_ranges(Box::new(std::iter::once(range)));
+    let bytes = stream
+        .next()
+        .await
+        .transpose()?
+        .ok_or(io::ErrorKind::UnexpectedEof)?;
+    if bytes.len() != expected_len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes)
+}
+
 async fn read_plane(file: &FileSlice, range: Range<usize>, raw_len: usize) -> io::Result<Vec<u8>> {
     let invalid_data = || io::Error::new(io::ErrorKind::InvalidData, "invalid substring plane");
-    let bytes = file.read_bytes_slice_async(range).await?;
+    let bytes = read_range(file, range).await?;
     let (payload, checksum) = checked_payload(bytes.as_slice()).ok_or_else(invalid_data)?;
     let plane = if payload.len() == raw_len {
         payload.to_vec()
@@ -207,7 +223,7 @@ async fn read_chunk(
     {
         return None;
     }
-    let directory = file.read_bytes_slice_async(offset..chunk.end).await.ok()?;
+    let directory = read_range(file, offset..chunk.end).await.ok()?;
     let (payload, checksum) = checked_payload(directory.as_slice())?;
     if crc32fast::hash(payload) != checksum {
         return None;
@@ -297,10 +313,7 @@ pub async fn candidate_blocks(
     }
     let footer_len = footer_len(block_count.div_ceil(BLOCKS_PER_CHUNK));
     let tail_start = file.len().saturating_sub(footer_len.max(V1_TRAILER_LEN));
-    let tail = file
-        .read_bytes_slice_async(tail_start..file.len())
-        .await
-        .ok()?;
+    let tail = read_range(file, tail_start..file.len()).await.ok()?;
     let mut hashes = query_hashes(needle);
     if let Some(footer) = validated_footer(
         &tail,

@@ -50,8 +50,8 @@ use quickwit_query::query_ast::{
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
-    BundleStorage, ByteRangeCache, CountingStorage, OwnedBytes, SearchSplitCache, Storage,
-    StorageResolver, TimeoutAndRetryStorage, wrap_storage_with_storage_cache,
+    BundleStorage, ByteRangeCache, CountingStorage, DownloadCounters, OwnedBytes, SearchSplitCache,
+    Storage, StorageResolver, TimeoutAndRetryStorage, wrap_storage_with_storage_cache,
 };
 use tantivy::aggregation::AggContextParams;
 use tantivy::aggregation::agg_req::{AggregationVariants, Aggregations};
@@ -372,12 +372,12 @@ pub(crate) async fn warmup(
     on_absent: &(dyn Fn(&Term, SegmentId) + Sync),
     predicate_cache: Arc<dyn PredicateCache>,
     split_id: &str,
-    split_resources: Option<(&SplitWarmupMemory, &HotDirectory)>,
+    split_resources: Option<(&SplitWarmupMemory, WildcardBlockLookup<'_>)>,
 ) -> crate::Result<WarmupOutcome> {
     debug!(warmup_info=?warmup_info);
-    let (warmup_memory, auxiliary_directory) = split_resources
-        .map_or((None, None), |(memory, directory)| {
-            (Some(memory), Some(directory as &dyn Directory))
+    let (warmup_memory, wildcard_lookup) = split_resources
+        .map_or((None, None), |(memory, lookup)| {
+            (Some(memory), Some(lookup))
         });
 
     // Early-abort optimization: the split's downloads can be cancelled as soon as
@@ -436,7 +436,7 @@ pub(crate) async fn warmup(
             split_id,
             priority,
             warmup_memory,
-            auxiliary_directory,
+            wildcard_lookup,
         )
         .await?;
         Ok::<(), SearchError>(())
@@ -638,15 +638,27 @@ impl QueryAstTransformer for WarmedHitsInjector {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WildcardBlockLookup<'a> {
+    directory: &'a dyn Directory,
+    downloads: &'a Arc<DownloadCounters>,
+}
+
 async fn wildcard_block_candidates(
-    directory: Option<&dyn Directory>,
+    lookup: Option<WildcardBlockLookup<'_>>,
     segment: &SegmentReader,
     field: Field,
     literal: Option<&LiteralWildcard>,
     path_prefix: &[u8],
     dictionary: &TermDictionary,
 ) -> Option<(usize, Vec<u32>)> {
-    let (directory, literal) = (directory?, literal?);
+    let (
+        WildcardBlockLookup {
+            directory,
+            downloads,
+        },
+        literal,
+    ) = (lookup?, literal?);
     let eligible = match segment.schema().get_field_entry(field).field_type() {
         FieldType::Str(_) => path_prefix.is_empty(),
         // Existing wildcard resolution includes the path terminator and string type.
@@ -689,7 +701,14 @@ async fn wildcard_block_candidates(
             }
         }
     };
-    match tokio::time::timeout(BLOCK_INDEX_LOOKUP_TIMEOUT, lookup).await {
+    // The probe is cancellable through the response body and cannot spend the
+    // ordinary allowance needed for the fallback scan and postings reads.
+    match tokio::time::timeout(
+        BLOCK_INDEX_LOOKUP_TIMEOUT,
+        downloads.with_optional_reads(lookup),
+    )
+    .await
+    {
         Ok(blocks) => blocks,
         Err(_) => {
             debug!(segment_id = %segment.segment_id(), field = field.field_id(), "wildcard block index lookup timed out");
@@ -705,7 +724,7 @@ async fn warm_up_automatons(
     split_id: &str,
     priority: Priority,
     warmup_memory: Option<&SplitWarmupMemory>,
-    auxiliary_directory: Option<&dyn Directory>,
+    wildcard_lookup: Option<WildcardBlockLookup<'_>>,
 ) -> crate::Result<WarmedHits> {
     let predicate_cache = &predicate_cache;
     let mut warm_up_futures = Vec::new();
@@ -775,7 +794,7 @@ async fn warm_up_automatons(
                     };
                     let literal = warmup.literal_wildcard.as_ref();
                     let blocks = wildcard_block_candidates(
-                        auxiliary_directory,
+                        wildcard_lookup,
                         segment_reader,
                         *field,
                         literal,
@@ -1127,7 +1146,13 @@ async fn leaf_search_single_split(
             &record_absence,
             ctx.searcher_context.predicate_cache.clone(),
             &split_id,
-            Some((warmup_memory.as_ref(), &hot_directory)),
+            Some((
+                warmup_memory.as_ref(),
+                WildcardBlockLookup {
+                    directory: &hot_directory,
+                    downloads: &download_counters,
+                },
+            )),
         )
         .instrument(warmup_span.clone())
         .await
@@ -3616,11 +3641,16 @@ mod tests {
         let segment = searcher.segment_reader(0);
         let body = segment.schema().get_field("body").unwrap();
         let directory = wildcard_test_sidecars(segment, body);
+        let downloads = Arc::default();
+        let lookup = WildcardBlockLookup {
+            directory: &directory,
+            downloads: &downloads,
+        };
         let inverted = segment.inverted_index(body).unwrap();
         for missing in [Infix("absent".into()), Suffix("absent".into())] {
             assert_eq!(
                 wildcard_block_candidates(
-                    Some(&directory),
+                    Some(lookup),
                     segment,
                     body,
                     Some(&missing),
@@ -3685,9 +3715,13 @@ mod tests {
                 let (Automaton::Regex(path, _), entry) = automatons.iter().next().unwrap();
                 assert_eq!(entry.literal_wildcard, literal);
                 let directory = wildcard_test_sidecars(segment, *physical_field);
+                let lookup = WildcardBlockLookup {
+                    directory: &directory,
+                    downloads: &downloads,
+                };
                 let inverted = segment.inverted_index(*physical_field).unwrap();
                 let candidate_blocks = wildcard_block_candidates(
-                    Some(&directory),
+                    Some(lookup),
                     segment,
                     *physical_field,
                     literal.as_ref(),
@@ -3714,7 +3748,7 @@ mod tests {
                     "split",
                     Priority::default(),
                     None,
-                    Some(&directory),
+                    Some(lookup),
                 )
                 .await
                 .unwrap();
@@ -3747,8 +3781,19 @@ mod tests {
         use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
         use tantivy::directory::{FileHandle, WatchCallback, WatchHandle, WritePtr};
 
-        #[derive(Clone, Debug)]
-        struct StalledRead(Arc<AtomicBool>);
+        #[derive(Clone, Debug, Default)]
+        struct StalledRead {
+            started: Arc<AtomicBool>,
+            cancelled: Arc<AtomicBool>,
+        }
+
+        struct MarkCancelled(Arc<AtomicBool>);
+
+        impl Drop for MarkCancelled {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
 
         impl HasLen for StalledRead {
             fn len(&self) -> usize {
@@ -3763,7 +3808,8 @@ mod tests {
             }
 
             async fn read_bytes_async(&self, _: Range<usize>) -> io::Result<OwnedBytes> {
-                self.0.store(true, Ordering::Relaxed);
+                self.started.store(true, Ordering::Relaxed);
+                let _cancelled = MarkCancelled(self.cancelled.clone());
                 std::future::pending().await
             }
         }
@@ -3808,12 +3854,17 @@ mod tests {
             LiteralWildcard::Suffix("ent".into()),
             LiteralWildcard::Infix("res".into()),
         ] {
-            let directory = StalledRead(Arc::default());
+            let directory = StalledRead::default();
+            let downloads = Arc::default();
+            let lookup = WildcardBlockLookup {
+                directory: &directory,
+                downloads: &downloads,
+            };
             let start = tokio::time::Instant::now();
             let result = tokio::time::timeout(
                 Duration::from_secs(2),
                 wildcard_block_candidates(
-                    Some(&directory),
+                    Some(lookup),
                     segment,
                     field,
                     Some(&literal),
@@ -3823,7 +3874,8 @@ mod tests {
             )
             .await?;
             assert_eq!(result, None);
-            assert!(directory.0.load(Ordering::Relaxed));
+            assert!(directory.started.load(Ordering::Relaxed));
+            assert!(directory.cancelled.load(Ordering::Relaxed));
             assert_eq!(start.elapsed(), Duration::from_secs(1));
         }
         Ok(())

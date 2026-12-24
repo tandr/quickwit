@@ -12,7 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::path::Path;
+use std::sync::Arc;
+
+use quickwit_storage::ByteRangeCache;
+use tantivy::Directory;
+use tantivy::directory::RamDirectory;
+
 use super::*;
+use crate::CachingDirectory;
 
 #[tokio::test]
 async fn selects_all_matching_blocks_and_tolerates_false_positives() {
@@ -29,7 +37,12 @@ async fn selects_all_matching_blocks_and_tolerates_false_positives() {
         builder.add_term(block, term.as_bytes()).unwrap();
     }
     builder.finish(field, 70).unwrap();
-    let file = FileSlice::from(bytes);
+    let ram = RamDirectory::create();
+    let path = Path::new("substring");
+    ram.atomic_write(path, &bytes).unwrap();
+    let cache = ByteRangeCache::with_infinite_capacity();
+    let directory = CachingDirectory::new(Arc::new(ram), cache.clone());
+    let file = directory.open_read(path).unwrap();
     assert_eq!(
         candidate_blocks(&file, field, 70, 70, b"xerox").await,
         Some(vec![0, 7, 64])
@@ -44,6 +57,7 @@ async fn selects_all_matching_blocks_and_tolerates_false_positives() {
     );
     assert_eq!(candidate_blocks(&file, field, 70, 70, b"ox").await, None);
     assert_eq!(candidate_blocks(&file, field, 70, 69, b"xerox").await, None);
+    assert_eq!(cache.get_num_bytes(), 0);
 }
 
 #[tokio::test]
