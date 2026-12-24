@@ -379,7 +379,7 @@ quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
 # Pin both workspace dependencies to the same Tantivy revision.
-tantivy = { git = "https://github.com/tandr/tantivy.git", rev = "f321aba2f7bae72886e97417fa19a76770792d3b", default-features = false, features = [
+tantivy = { git = "https://github.com/tandr/tantivy.git", rev = "f8a4e90edd79d5c4edb38b7316f091d866b00271", default-features = false, features = [
   "jitexpr",
   "lz4-compression",
   "mmap",
@@ -389,8 +389,8 @@ tantivy = { git = "https://github.com/tandr/tantivy.git", rev = "f321aba2f7bae72
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/tandr/tantivy.git", rev = "f321aba2f7bae72886e97417fa19a76770792d3b" }
-tantivy-sstable = { git = "https://github.com/tandr/tantivy.git", rev = "f321aba2f7bae72886e97417fa19a76770792d3b" }
+tantivy-common = { git = "https://github.com/tandr/tantivy.git", rev = "f8a4e90edd79d5c4edb38b7316f091d866b00271" }
+tantivy-sstable = { git = "https://github.com/tandr/tantivy.git", rev = "f8a4e90edd79d5c4edb38b7316f091d866b00271" }
 tantivy-fst = "0.5"
 
 [patch.crates-io]
