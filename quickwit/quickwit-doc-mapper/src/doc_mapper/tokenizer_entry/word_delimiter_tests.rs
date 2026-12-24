@@ -229,3 +229,69 @@ fn test_word_delimiter_filtered_queries() {
         }
     }
 }
+
+#[test]
+fn test_escaped_wildcard_query_with_word_delimiter() {
+    use quickwit_query::query_ast::query_ast_from_user_text;
+    use tantivy::collector::DocSetCollector;
+    use tantivy::{Index, doc};
+
+    let mapper: crate::DocMapper = serde_json::from_str(
+        r#"{
+        "tokenizers": [{
+            "name": "words",
+            "type": "regex",
+            "pattern": "\\S+",
+            "filters": [
+                {"type": "word_delimiter_graph", "min_length": 3,
+                 "preserve_original": true, "email_aliases": true},
+                "lower_caser"
+            ]
+        }],
+        "field_mappings": [
+            {"name": "body", "type": "array<text>", "tokenizer": "words", "record": "position"}
+        ]
+    }"#,
+    )
+    .unwrap();
+    let schema = mapper.schema();
+    let field = schema.get_field("body").unwrap();
+    let mut index = Index::create_in_ram(schema.clone());
+    index.set_tokenizers(mapper.tokenizer_manager().tantivy_manager().clone());
+    let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+    for text in [
+        "foo*bar foo?baz",
+        "fooxbar fooybaz",
+        "foo bar foo baz",
+        "foo-bar foo-baz",
+        r"plainword plain\slash",
+        r"foo\*bar foo\?baz",
+    ] {
+        writer.add_document(doc!(field => text)).unwrap();
+    }
+    writer.commit().unwrap();
+
+    let searcher = index.reader().unwrap().searcher();
+    for (text, expected) in [
+        (r"body:foo\*bar", &[0][..]),
+        (r"body:foo\?baz", &[0]),
+        (r#"body:"foo\*bar""#, &[0]),
+        (r#"body:"foo\?baz""#, &[0]),
+        (r"body:foo\*ba?", &[0]),
+        (r"body:foo\?ba*", &[0]),
+        ("body:foo?bar", &[0, 1, 3]),
+        ("body:foo?baz", &[0, 1, 3]),
+        ("body:fooxbar", &[1]),
+        ("body:plainword", &[4]),
+        (r"body:plain\\slash", &[4]),
+    ] {
+        let ast = query_ast_from_user_text(text, None)
+            .parse_user_query(mapper.default_search_fields())
+            .unwrap();
+        let (query, _) = mapper.query(schema.clone(), ast, true).unwrap();
+        let matches = searcher.search(&*query, &DocSetCollector).unwrap();
+        let mut ids: Vec<_> = matches.into_iter().map(|addr| addr.doc_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{text}: {query:?}");
+    }
+}
