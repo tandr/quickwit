@@ -3523,7 +3523,10 @@ mod tests {
         assert_eq!(dictionary.num_blocks(), 1);
         let mut stream = dictionary.stream().unwrap();
         let mut suffixes = std::collections::BTreeSet::new();
-        let mut builder = substring_blocks::SubstringBlockBuilder::new(1).unwrap();
+        let mut substring_bytes = Vec::new();
+        let mut builder = substring_blocks::SubstringBlockBuilder::new(1, &mut substring_bytes)
+            .unwrap()
+            .unwrap();
         let is_json = matches!(
             segment.schema().get_field_entry(field).field_type(),
             FieldType::JsonObject(_)
@@ -3553,9 +3556,8 @@ mod tests {
             .atomic_write(&file_path(segment, field), suffix_bytes.get_ref())
             .unwrap();
 
-        let mut substring_bytes = Vec::new();
         builder
-            .write(field, dictionary.num_terms() as u64, &mut substring_bytes)
+            .finish(field, dictionary.num_terms() as u64)
             .unwrap();
         directory
             .atomic_write(

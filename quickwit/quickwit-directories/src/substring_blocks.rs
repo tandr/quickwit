@@ -13,32 +13,45 @@
 // limitations under the License.
 
 //! Optional block candidates for unscored literal substring searches.
+//!
+//! Version 2 stores fixed-size groups of dictionary blocks. Each group has
+//! independently compressed trigram planes followed by a table of plane offsets.
+//! The file ends with the chunk offsets, total plane populations and a checksum.
 
-use std::io::{self, Write};
+use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
 
-use futures::future::try_join_all;
+use futures::future::{BoxFuture, join_all, try_join_all};
 use tantivy::directory::FileSlice;
 use tantivy::index::SegmentId;
 use tantivy::schema::Field;
 use tantivy_common::HasLen;
-use zstd::bulk::Compressor;
+
+mod writer;
+
+pub use writer::SubstringBlockBuilder;
 
 const MAGIC: &[u8; 4] = b"QWSI";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER_LEN: usize = 24;
 const NUM_HASHES: usize = 4096;
 const WORD_BITS: usize = u64::BITS as usize;
 const WORD_BYTES: usize = size_of::<u64>();
 const CHECKSUM_BYTES: usize = size_of::<u32>();
-const TRAILER_LEN: usize = HEADER_LEN + (NUM_HASHES + 1) * size_of::<u32>() + CHECKSUM_BYTES;
-// Bound the scratch matrix to 512 MiB per field.
-const MAX_BLOCKS: usize = 1 << 20;
-// A query needing more ranges takes the regular matcher path.
-const MAX_QUERY_PLANES: usize = 16;
+const OFFSET_BYTES: usize = size_of::<u32>();
+const CHUNK_DIRECTORY_LEN: usize = (NUM_HASHES + 1) * OFFSET_BYTES + CHECKSUM_BYTES;
+// 32 MiB of uncompressed matrix per writer, regardless of split size.
+const BLOCKS_PER_CHUNK: usize = 1 << 16;
+const CHUNKS_IN_FLIGHT: usize = 4;
+// A disjoint subset of mandatory trigrams is sufficient for safe pruning.
+const QUERY_PLANES: usize = 16;
+const V1_TRAILER_LEN: usize = HEADER_LEN + CHUNK_DIRECTORY_LEN;
+// Version 1 requires reading complete planes. Its writer never exceeded this limit.
+const V1_BLOCK_LIMIT: usize = 1 << 20;
 
 /// Relative path for a field's substring index, scoped to an immutable segment.
+/// The footer records the format version so upgraded readers can use older files.
 pub fn component_path(segment_id: SegmentId, field: Field) -> PathBuf {
     PathBuf::from(format!(
         "{}.substring-blocks-{}.v1",
@@ -52,158 +65,35 @@ fn trigram_hash(trigram: &[u8]) -> usize {
     ((input.wrapping_mul(0x9e37_79b1) >> 19) as usize) % NUM_HASHES
 }
 
-#[derive(Clone, Copy)]
-struct Layout {
-    block_count: usize,
-    words: usize,
+fn header(version: u32, field: Field, block_count: u32, term_count: u64) -> [u8; HEADER_LEN] {
+    let mut header = [0; HEADER_LEN];
+    header[..4].copy_from_slice(MAGIC);
+    header[4..8].copy_from_slice(&version.to_le_bytes());
+    header[8..12].copy_from_slice(&field.field_id().to_le_bytes());
+    header[12..16].copy_from_slice(&block_count.to_le_bytes());
+    header[16..24].copy_from_slice(&term_count.to_le_bytes());
+    header
 }
 
-impl Layout {
-    fn new(block_count: usize) -> Option<Self> {
-        if !(1..=MAX_BLOCKS).contains(&block_count) {
-            return None;
-        }
-        Some(Self {
-            block_count,
-            words: block_count.div_ceil(WORD_BITS),
-        })
-    }
-
-    fn header(self, field: Field, term_count: u64) -> [u8; HEADER_LEN] {
-        let mut header = [0; HEADER_LEN];
-        header[..4].copy_from_slice(MAGIC);
-        header[4..8].copy_from_slice(&VERSION.to_le_bytes());
-        header[8..12].copy_from_slice(&field.field_id().to_le_bytes());
-        header[12..16].copy_from_slice(&(self.block_count as u32).to_le_bytes());
-        header[16..24].copy_from_slice(&term_count.to_le_bytes());
-        header
-    }
-
-    fn raw_plane_len(self) -> usize {
-        self.words * WORD_BYTES
-    }
+fn raw_plane_len(block_count: usize) -> usize {
+    block_count.div_ceil(WORD_BITS) * WORD_BYTES
 }
 
-/// Collects trigram memberships for the physical blocks of a field's term dictionary.
-///
-/// The on-disk matrix stores one bit per block for each hash. A query fetches
-/// just the hash planes of its mandatory trigrams.
-pub struct SubstringBlockBuilder {
-    layout: Layout,
-    planes: Vec<u64>,
-    block: usize,
-    saw_term: bool,
-    hashes_in_block: [u64; NUM_HASHES / WORD_BITS],
+fn footer_len(chunk_count: usize) -> usize {
+    HEADER_LEN + (chunk_count + 1) * size_of::<u64>() + NUM_HASHES * OFFSET_BYTES + CHECKSUM_BYTES
 }
 
-impl SubstringBlockBuilder {
-    /// Returns `None` if the dictionary is empty, exceeds the size limit or cannot allocate its
-    /// scratch matrix.
-    pub fn new(block_count: usize) -> Option<Self> {
-        let layout = Layout::new(block_count)?;
-        let mut planes = Vec::new();
-        planes.try_reserve_exact(NUM_HASHES * layout.words).ok()?;
-        planes.resize(NUM_HASHES * layout.words, 0);
-        Some(Self {
-            layout,
-            planes,
-            block: 0,
-            saw_term: false,
-            hashes_in_block: [0; NUM_HASHES / WORD_BITS],
-        })
-    }
-
-    /// Adds a term in physical block order.
-    pub fn add_term(&mut self, block: u32, term: &[u8]) -> io::Result<()> {
-        let block = block as usize;
-        if block != self.block {
-            if !self.saw_term || block != self.block + 1 || block >= self.layout.block_count {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "substring block IDs are not contiguous",
-                ));
-            }
-            self.finish_block();
-            self.block = block;
-        }
-        self.saw_term = true;
-        for trigram in term.windows(3) {
-            let hash = trigram_hash(trigram);
-            self.hashes_in_block[hash / WORD_BITS] |= 1 << (hash % WORD_BITS);
-        }
-        Ok(())
-    }
-
-    fn finish_block(&mut self) {
-        let word = self.block / WORD_BITS;
-        let bit = 1 << (self.block % WORD_BITS);
-        for (word_idx, hashes) in self.hashes_in_block.iter_mut().enumerate() {
-            while *hashes != 0 {
-                let hash = word_idx * WORD_BITS + hashes.trailing_zeros() as usize;
-                self.planes[hash * self.layout.words + word] |= bit;
-                *hashes &= *hashes - 1;
-            }
-        }
-    }
-
-    /// Writes the index, verifying membership data was supplied for every block.
-    pub fn write(
-        mut self,
-        field: Field,
-        term_count: u64,
-        mut output: impl Write,
-    ) -> io::Result<()> {
-        if !self.saw_term || self.block + 1 != self.layout.block_count {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "substring index did not receive every dictionary block",
-            ));
-        }
-        self.finish_block();
-        let mut trailer = Vec::with_capacity(TRAILER_LEN);
-        trailer.extend_from_slice(&self.layout.header(field, term_count));
-        trailer.extend_from_slice(&0u32.to_le_bytes());
-        let mut offset = 0u32;
-        let mut bytes = Vec::with_capacity(self.layout.raw_plane_len());
-        let mut compressor = Compressor::new(1)?;
-        for plane in self.planes.chunks_exact(self.layout.words) {
-            bytes.clear();
-            for word in plane {
-                bytes.extend_from_slice(&word.to_le_bytes());
-            }
-            let compressed = compressor.compress(&bytes)?;
-            let payload = if compressed.len() < bytes.len() {
-                &compressed
-            } else {
-                &bytes
-            };
-            output.write_all(payload)?;
-            output.write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
-            offset += (payload.len() + CHECKSUM_BYTES) as u32;
-            trailer.extend_from_slice(&offset.to_le_bytes());
-        }
-        let checksum = crc32fast::hash(&trailer);
-        trailer.extend_from_slice(&checksum.to_le_bytes());
-        output.write_all(&trailer)?;
-        Ok(())
-    }
-}
-
-fn query_hashes(needle: &[u8]) -> Option<Vec<usize>> {
-    if needle.len() < 3 {
-        return None;
-    }
+fn query_hashes(needle: &[u8]) -> Vec<usize> {
+    let mut seen = [false; NUM_HASHES];
     let mut hashes = Vec::new();
     for trigram in needle.windows(3) {
         let hash = trigram_hash(trigram);
-        if !hashes.contains(&hash) {
-            if hashes.len() == MAX_QUERY_PLANES {
-                return None;
-            }
+        if !seen[hash] {
+            seen[hash] = true;
             hashes.push(hash);
         }
     }
-    Some(hashes)
+    hashes
 }
 
 fn checked_payload(bytes: &[u8]) -> Option<(&[u8], u32)> {
@@ -211,18 +101,39 @@ fn checked_payload(bytes: &[u8]) -> Option<(&[u8], u32)> {
     Some((payload, u32::from_le_bytes(*checksum)))
 }
 
-fn plane_range(trailer: &[u8], hash: usize, max_offset: usize) -> Option<Range<usize>> {
-    let offset = HEADER_LEN + hash * size_of::<u32>();
-    let start = u32::from_le_bytes(trailer[offset..offset + 4].try_into().ok()?) as usize;
-    let end = u32::from_le_bytes(trailer[offset + 4..offset + 8].try_into().ok()?) as usize;
-    (start < end && end <= max_offset).then_some(start..end)
+fn read_u32(bytes: &[u8], index: usize) -> u32 {
+    let start = index * OFFSET_BYTES;
+    u32::from_le_bytes(bytes[start..start + OFFSET_BYTES].try_into().unwrap())
+}
+
+fn plane_ranges(
+    directory: &[u8],
+    hashes: &[usize],
+    data: Range<usize>,
+    raw_len: usize,
+    implicit_zeros: bool,
+) -> Option<Vec<Range<usize>>> {
+    if directory.len() != (NUM_HASHES + 1) * OFFSET_BYTES
+        || read_u32(directory, 0) != 0
+        || read_u32(directory, NUM_HASHES) as usize != data.len()
+    {
+        return None;
+    }
+    hashes
+        .iter()
+        .map(|&hash| {
+            let start = read_u32(directory, hash) as usize;
+            let end = read_u32(directory, hash + 1) as usize;
+            ((start < end || (implicit_zeros && start == end))
+                && end <= data.len()
+                && end - start <= raw_len + CHECKSUM_BYTES)
+                .then(|| data.start + start..data.start + end)
+        })
+        .collect()
 }
 
 async fn read_plane(file: &FileSlice, range: Range<usize>, raw_len: usize) -> io::Result<Vec<u8>> {
     let invalid_data = || io::Error::new(io::ErrorKind::InvalidData, "invalid substring plane");
-    if range.len() <= CHECKSUM_BYTES || range.len() > raw_len + CHECKSUM_BYTES {
-        return Err(invalid_data());
-    }
     let bytes = file.read_bytes_slice_async(range).await?;
     let (payload, checksum) = checked_payload(bytes.as_slice()).ok_or_else(invalid_data)?;
     let plane = if payload.len() == raw_len {
@@ -236,10 +147,143 @@ async fn read_plane(file: &FileSlice, range: Range<usize>, raw_len: usize) -> io
     Ok(plane)
 }
 
-/// Reads and intersects the mandatory trigram planes.
-///
-/// The returned physical block IDs still require full term verification. Missing,
-/// malformed and unsupported sidecars fall back to the ordinary dictionary scan.
+async fn read_planes(
+    file: &FileSlice,
+    directory: &[u8],
+    hashes: &[usize],
+    data: Range<usize>,
+    block_count: usize,
+    implicit_zeros: bool,
+) -> Option<Vec<Vec<u8>>> {
+    let raw_len = raw_plane_len(block_count);
+    let ranges = plane_ranges(directory, hashes, data, raw_len, implicit_zeros)?;
+    // Empty ranges in the checksummed chunk directory represent all-zero planes.
+    if ranges.iter().any(Range::is_empty) {
+        return Some(vec![vec![0; raw_len]]);
+    }
+    try_join_all(
+        ranges
+            .into_iter()
+            .map(|range| read_plane(file, range, raw_len)),
+    )
+    .await
+    .ok()
+}
+
+fn append_candidates(
+    output: &mut Vec<u32>,
+    planes: &[Vec<u8>],
+    first_block: usize,
+    block_count: usize,
+) -> Option<()> {
+    for offset in 0..block_count.div_ceil(WORD_BITS) {
+        let range = offset * WORD_BYTES..(offset + 1) * WORD_BYTES;
+        let mut mask = planes.iter().fold(u64::MAX, |mask, bytes| {
+            let word = u64::from_le_bytes(bytes[range.clone()].try_into().unwrap());
+            mask & word
+        });
+        output.try_reserve(mask.count_ones() as usize).ok()?;
+        while mask != 0 {
+            let block = offset * WORD_BITS + mask.trailing_zeros() as usize;
+            if block >= block_count {
+                return None;
+            }
+            output.push((first_block + block) as u32);
+            mask &= mask - 1;
+        }
+    }
+    Some(())
+}
+
+async fn read_chunk(
+    file: &FileSlice,
+    chunk: Range<usize>,
+    hashes: &[usize],
+    block_count: usize,
+) -> Option<Vec<Vec<u8>>> {
+    let offset = chunk.end.checked_sub(CHUNK_DIRECTORY_LEN)?;
+    if offset < chunk.start
+        || offset - chunk.start > NUM_HASHES * (raw_plane_len(block_count) + CHECKSUM_BYTES)
+    {
+        return None;
+    }
+    let directory = file.read_bytes_slice_async(offset..chunk.end).await.ok()?;
+    let (payload, checksum) = checked_payload(directory.as_slice())?;
+    if crc32fast::hash(payload) != checksum {
+        return None;
+    }
+    read_planes(
+        file,
+        payload,
+        hashes,
+        chunk.start..offset,
+        block_count,
+        true,
+    )
+    .await
+}
+
+fn chunk_offsets(raw: &[u8], end: usize) -> Option<Vec<usize>> {
+    let offsets = raw
+        .chunks_exact(size_of::<u64>())
+        .map(|bytes| usize::try_from(u64::from_le_bytes(bytes.try_into().unwrap())).ok())
+        .collect::<Option<Vec<_>>>()?;
+    if offsets.first() != Some(&0)
+        || offsets.last() != Some(&end)
+        || offsets.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return None;
+    }
+    Some(offsets)
+}
+
+async fn read_chunked_candidates(
+    file: &FileSlice,
+    payload: &[u8],
+    data_len: usize,
+    block_count: usize,
+    mut hashes: Vec<usize>,
+) -> Option<Vec<u32>> {
+    let (offsets, populations) = payload[HEADER_LEN..]
+        .split_at((block_count.div_ceil(BLOCKS_PER_CHUNK) + 1) * size_of::<u64>());
+    let offsets = chunk_offsets(offsets, data_len)?;
+    hashes.sort_unstable_by_key(|&hash| (read_u32(populations, hash), hash));
+    hashes.truncate(QUERY_PLANES);
+
+    let mut candidates = Vec::new();
+    let chunk_count = offsets.len() - 1;
+    for start in (0..chunk_count).step_by(CHUNKS_IN_FLIGHT) {
+        let end = (start + CHUNKS_IN_FLIGHT).min(chunk_count);
+        let mut reads = Vec::with_capacity(end - start);
+        let mut geometry = Vec::with_capacity(end - start);
+        for id in start..end {
+            let first_block = id * BLOCKS_PER_CHUNK;
+            let count = (block_count - first_block).min(BLOCKS_PER_CHUNK);
+            let range = offsets[id]..offsets[id + 1];
+            let read: BoxFuture<'_, _> = Box::pin(read_chunk(file, range, &hashes, count));
+            reads.push(read);
+            geometry.push((first_block, count));
+        }
+        for ((first_block, count), planes) in geometry.into_iter().zip(join_all(reads).await) {
+            append_candidates(&mut candidates, &planes?, first_block, count)?;
+        }
+    }
+    Some(candidates)
+}
+
+fn validated_footer<'a>(
+    tail: &'a [u8],
+    len: usize,
+    required_header: &[u8; HEADER_LEN],
+) -> Option<&'a [u8]> {
+    let (payload, checksum) = checked_payload(tail.get(tail.len().checked_sub(len)?..)?)?;
+    (payload.starts_with(required_header) && crc32fast::hash(payload) == checksum)
+        .then_some(payload)
+}
+
+/// Intersects a subset of mandatory trigram planes. Candidate blocks still require
+/// full term verification. Missing, malformed and unsupported sidecars fall back
+/// to the ordinary dictionary scan.
 pub async fn candidate_blocks(
     file: &FileSlice,
     field: Field,
@@ -247,132 +291,43 @@ pub async fn candidate_blocks(
     term_count: u64,
     needle: &[u8],
 ) -> Option<Vec<u32>> {
-    let hashes = query_hashes(needle)?;
-    let layout = Layout::new(block_count)?;
-    let plane_bytes = file.len().checked_sub(TRAILER_LEN)?;
-    if plane_bytes > NUM_HASHES * (layout.raw_plane_len() + CHECKSUM_BYTES) {
+    let total = u32::try_from(block_count).ok()?;
+    if total == 0 || needle.len() < 3 {
         return None;
     }
-    let trailer = file
-        .read_bytes_slice_async(plane_bytes..file.len())
+    let footer_len = footer_len(block_count.div_ceil(BLOCKS_PER_CHUNK));
+    let tail_start = file.len().saturating_sub(footer_len.max(V1_TRAILER_LEN));
+    let tail = file
+        .read_bytes_slice_async(tail_start..file.len())
         .await
         .ok()?;
-    let (trailer, checksum) = checked_payload(trailer.as_slice())?;
-    if trailer.len() != TRAILER_LEN - CHECKSUM_BYTES
-        || trailer[..HEADER_LEN] != layout.header(field, term_count)
-        || crc32fast::hash(trailer) != checksum
-    {
+    let mut hashes = query_hashes(needle);
+    if let Some(footer) = validated_footer(
+        &tail,
+        footer_len,
+        &header(VERSION, field, total, term_count),
+    ) {
+        return read_chunked_candidates(file, footer, file.len() - footer_len, block_count, hashes)
+            .await;
+    }
+    if block_count > V1_BLOCK_LIMIT {
         return None;
     }
-    let ranges = hashes
-        .into_iter()
-        .map(|hash| plane_range(trailer, hash, plane_bytes))
-        .collect::<Option<Vec<_>>>()?;
-    let planes = try_join_all(
-        ranges
-            .into_iter()
-            .map(|range| read_plane(file, range, layout.raw_plane_len())),
+    let legacy = validated_footer(&tail, V1_TRAILER_LEN, &header(1, field, total, term_count))?;
+    hashes.truncate(QUERY_PLANES);
+    let planes = read_planes(
+        file,
+        &legacy[HEADER_LEN..],
+        &hashes,
+        0..file.len() - V1_TRAILER_LEN,
+        block_count,
+        false,
     )
-    .await
-    .ok()?;
-    let mut blocks = Vec::new();
-    for offset in 0..layout.words {
-        let range = offset * WORD_BYTES..(offset + 1) * WORD_BYTES;
-        let mut mask = planes.iter().fold(u64::MAX, |mask, bytes| {
-            let word =
-                u64::from_le_bytes(bytes[range.clone()].try_into().expect("fixed word length"));
-            mask & word
-        });
-        while mask != 0 {
-            let block = offset * WORD_BITS + mask.trailing_zeros() as usize;
-            if block >= layout.block_count {
-                return None;
-            }
-            blocks.push(block as u32);
-            mask &= mask - 1;
-        }
-    }
-    Some(blocks)
+    .await?;
+    let mut candidates = Vec::new();
+    append_candidates(&mut candidates, &planes, 0, block_count)?;
+    Some(candidates)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn selects_all_matching_blocks_and_tolerates_false_positives() {
-        let field = Field::from_field_id(3);
-        let mut builder = SubstringBlockBuilder::new(70).unwrap();
-        for block in 0..70 {
-            let term = match block {
-                0 => "a xerox",
-                7 => "xer erox",
-                64 => "a xerox . 雪だるま",
-                _ => "unrelated",
-            };
-            builder.add_term(block, term.as_bytes()).unwrap();
-        }
-        let mut bytes = Vec::new();
-        builder.write(field, 70, &mut bytes).unwrap();
-        let file = FileSlice::from(bytes);
-        assert_eq!(
-            candidate_blocks(&file, field, 70, 70, b"xerox").await,
-            Some(vec![0, 7, 64])
-        );
-        assert_eq!(
-            candidate_blocks(&file, field, 70, 70, "雪だるま".as_bytes()).await,
-            Some(vec![64])
-        );
-        assert_eq!(
-            candidate_blocks(&file, field, 70, 70, b"zephyr").await,
-            Some(vec![])
-        );
-        assert_eq!(candidate_blocks(&file, field, 70, 70, b"ox").await, None);
-        assert_eq!(candidate_blocks(&file, field, 70, 69, b"xerox").await, None);
-    }
-
-    #[tokio::test]
-    async fn round_trips_independent_compressed_planes() {
-        const BLOCK_COUNT: usize = 4096;
-        let field = Field::from_field_id(3);
-        let mut builder = SubstringBlockBuilder::new(BLOCK_COUNT).unwrap();
-        let mut expected = Vec::new();
-        for block in 0..BLOCK_COUNT as u32 {
-            let term: &[u8] = if block % 31 == 0 {
-                expected.push(block);
-                b"xerox"
-            } else {
-                b"unrelated"
-            };
-            builder.add_term(block, term).unwrap();
-        }
-        let mut bytes = Vec::new();
-        builder
-            .write(field, BLOCK_COUNT as u64, &mut bytes)
-            .unwrap();
-        let start = bytes.len() - TRAILER_LEN;
-        let layout = Layout::new(BLOCK_COUNT).unwrap();
-        let range = plane_range(&bytes[start..], trigram_hash(b"xer"), start).unwrap();
-        assert!(range.len() < layout.raw_plane_len() + CHECKSUM_BYTES);
-        let file = FileSlice::from(bytes);
-        assert_eq!(
-            candidate_blocks(&file, field, BLOCK_COUNT, BLOCK_COUNT as u64, b"xerox").await,
-            Some(expected)
-        );
-    }
-
-    #[tokio::test]
-    async fn falls_back_when_a_selected_plane_is_corrupt() {
-        let field = Field::from_field_id(3);
-        let mut builder = SubstringBlockBuilder::new(1).unwrap();
-        builder.add_term(0, b"xerox").unwrap();
-        let mut bytes = Vec::new();
-        builder.write(field, 1, &mut bytes).unwrap();
-        let start = bytes.len() - TRAILER_LEN;
-        let range = plane_range(&bytes[start..], trigram_hash(b"xer"), start).unwrap();
-        bytes[range.start] ^= 1;
-
-        let file = FileSlice::from(bytes);
-        assert_eq!(candidate_blocks(&file, field, 1, 1, b"xerox").await, None);
-    }
-}
+mod tests;
