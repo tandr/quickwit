@@ -1003,7 +1003,17 @@ async fn leaf_search_single_split(
         .collect::<FuturesUnordered<_>>()
         .any(|entry| ready(matches!(entry, Some((_segment_id, hits)) if hits.is_empty())))
         .await;
-    let warmup_outcome = if cached_known_empty {
+    let warmup_outcome = if cached_known_empty
+        || crate::term_bloom::proves_no_matches(
+            &hot_directory,
+            &searcher,
+            query.as_ref(),
+            &warmup_info.required_terms,
+            ctx.doc_mapper.term_bloom_fields(),
+            &download_counters,
+        )
+        .await
+    {
         WarmupOutcome::NoMatches
     } else {
         // Record every required term proven absent during warmup, so any future query

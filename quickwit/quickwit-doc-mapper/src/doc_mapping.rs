@@ -132,6 +132,11 @@ pub struct DocMapping {
     #[serde(default)]
     pub tag_fields: BTreeSet<String>,
 
+    /// Indexed text fields that opt in to exact-term Bloom routing.
+    #[schema(value_type = Vec<String>)]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub term_bloom_fields: BTreeSet<String>,
+
     /// Expresses via a "mini-DSL" how to route documents to split partitions.
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,6 +205,7 @@ mod tests {
             ],
             timestamp_field: Some("timestamp".to_string()),
             tag_fields: BTreeSet::from_iter(["level".to_string()]),
+            term_bloom_fields: BTreeSet::from(["message".to_string()]),
             partition_key: Some("tenant_id".to_string()),
             max_num_partitions: NonZeroU32::new(100).unwrap(),
             index_field_presence: true,
@@ -230,6 +236,7 @@ mod tests {
         assert!(doc_mapping.field_mappings.is_empty());
         assert_eq!(doc_mapping.timestamp_field, None);
         assert!(doc_mapping.tag_fields.is_empty());
+        assert!(doc_mapping.term_bloom_fields.is_empty());
         assert_eq!(doc_mapping.partition_key, None);
         assert_eq!(
             doc_mapping.max_num_partitions,

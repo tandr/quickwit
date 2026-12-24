@@ -84,6 +84,8 @@ pub struct DocMapper {
     schema: Schema,
     /// List of field names used for tagging.
     tag_field_names: BTreeSet<String>,
+    /// Indexed text fields configured for exact-term Bloom routing.
+    term_bloom_fields: BTreeSet<String>,
     /// The partition key is a DSL used to route documents
     /// into specific splits.
     partition_key: RoutingExpr,
@@ -139,6 +141,7 @@ impl From<DocMapper> for DocMapperBuilder {
             field_mappings: default_doc_mapper.field_mappings.into(),
             timestamp_field: default_doc_mapper.timestamp_field_name,
             tag_fields: default_doc_mapper.tag_field_names,
+            term_bloom_fields: default_doc_mapper.term_bloom_fields,
             partition_key: partition_key_opt,
             max_num_partitions: default_doc_mapper.max_num_partitions,
             index_field_presence: default_doc_mapper.index_field_presence,
@@ -270,6 +273,18 @@ impl TryFrom<DocMapperBuilder> for DocMapper {
         for tag_field_name in &doc_mapping.tag_fields {
             validate_tag(tag_field_name, &schema)?;
         }
+        if doc_mapping.term_bloom_fields.len() > 16 {
+            bail!("at most 16 fields may use exact-term Bloom routing");
+        }
+        for field_name in &doc_mapping.term_bloom_fields {
+            let field = schema
+                .get_field(field_name)
+                .with_context(|| format!("unknown term Bloom field `{field_name}`"))?;
+            let entry = schema.get_field_entry(field);
+            if !entry.is_indexed() || !matches!(entry.field_type(), FieldType::Str(_)) {
+                bail!("term Bloom field `{field_name}` must be indexed text");
+            }
+        }
 
         let partition_key_expr: &str = doc_mapping.partition_key.as_deref().unwrap_or("");
         let partition_key = RoutingExpr::new(partition_key_expr).with_context(|| {
@@ -297,6 +312,7 @@ impl TryFrom<DocMapperBuilder> for DocMapper {
             field_mappings,
             concatenate_dynamic_fields,
             tag_field_names,
+            term_bloom_fields: doc_mapping.term_bloom_fields,
             partition_key,
             max_num_partitions: doc_mapping.max_num_partitions,
             mode: doc_mapping.mode,
@@ -709,6 +725,11 @@ impl DocMapper {
             .collect()
     }
 
+    /// Returns the configured exact-term Bloom field names.
+    pub fn term_bloom_fields(&self) -> &BTreeSet<String> {
+        &self.term_bloom_fields
+    }
+
     /// Returns the maximum number of partitions.
     pub fn max_num_partitions(&self) -> NonZeroU32 {
         self.max_num_partitions
@@ -722,7 +743,7 @@ impl DocMapper {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet};
     use std::iter::zip;
 
     use itertools::Itertools;
@@ -1680,6 +1701,41 @@ mod tests {
                 .to_string(),
             "tags collection is not allowed on `bytes` fields".to_string(),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_term_bloom_fields_require_indexed_text() -> anyhow::Result<()> {
+        let mut mapping = serde_json::json!({
+            "field_mappings": [
+                {"name": "message", "type": "array<text>"},
+                {"name": "metadata", "type": "json"},
+                {"name": "stored", "type": "text", "indexed": false},
+            ]
+        });
+        let default_mapper: DocMapper = serde_json::from_value(mapping.clone())?;
+        assert!(default_mapper.term_bloom_fields().is_empty());
+        assert!(
+            serde_json::to_value(default_mapper)?
+                .get("term_bloom_fields")
+                .is_none()
+        );
+
+        mapping["term_bloom_fields"] = serde_json::json!(["message"]);
+        let mapper: DocMapper = serde_json::from_value(mapping.clone())?;
+        assert_eq!(
+            mapper.term_bloom_fields(),
+            &BTreeSet::from(["message".to_string()])
+        );
+        let restored: DocMapper = serde_json::from_value(serde_json::to_value(mapper)?)?;
+        assert_eq!(
+            restored.term_bloom_fields(),
+            &BTreeSet::from(["message".to_string()])
+        );
+        for field in ["metadata", "stored", "missing"] {
+            mapping["term_bloom_fields"] = serde_json::json!([field]);
+            assert!(serde_json::from_value::<DocMapper>(mapping.clone()).is_err());
+        }
         Ok(())
     }
 

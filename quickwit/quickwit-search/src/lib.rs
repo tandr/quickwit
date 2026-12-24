@@ -30,6 +30,7 @@ mod invoker;
 /// Leaf search operations.
 pub mod leaf;
 mod leaf_cache;
+mod term_bloom;
 mod list_fields;
 mod list_terms;
 mod metrics_trackers;
