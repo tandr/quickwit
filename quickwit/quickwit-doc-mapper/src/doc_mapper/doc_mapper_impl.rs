@@ -273,16 +273,18 @@ impl TryFrom<DocMapperBuilder> for DocMapper {
         for tag_field_name in &doc_mapping.tag_fields {
             validate_tag(tag_field_name, &schema)?;
         }
-        if doc_mapping.term_bloom_fields.len() > 16 {
-            bail!("at most 16 fields may use exact-term Bloom routing");
-        }
         for field_name in &doc_mapping.term_bloom_fields {
             let field = schema
                 .get_field(field_name)
                 .with_context(|| format!("unknown term Bloom field `{field_name}`"))?;
             let entry = schema.get_field_entry(field);
-            if !entry.is_indexed() || !matches!(entry.field_type(), FieldType::Str(_)) {
-                bail!("term Bloom field `{field_name}` must be indexed text");
+            if !entry.is_indexed()
+                || !matches!(
+                    entry.field_type(),
+                    FieldType::Str(_) | FieldType::JsonObject(_)
+                )
+            {
+                bail!("term Bloom field `{field_name}` must be indexed text or JSON");
             }
         }
 
@@ -1717,12 +1719,14 @@ mod tests {
     }
 
     #[test]
-    fn test_term_bloom_fields_require_indexed_text() -> anyhow::Result<()> {
+    fn test_term_bloom_fields_require_indexed_text_or_json() -> anyhow::Result<()> {
         let mut mapping = serde_json::json!({
+            "mode": "dynamic",
             "field_mappings": [
                 {"name": "message", "type": "array<text>"},
-                {"name": "metadata", "type": "json"},
+                {"name": "metadata", "type": "array<json>"},
                 {"name": "stored", "type": "text", "indexed": false},
+                {"name": "numeric", "type": "u64"},
             ]
         });
         let default_mapper: DocMapper = serde_json::from_value(mapping.clone())?;
@@ -1733,21 +1737,33 @@ mod tests {
                 .is_none()
         );
 
-        mapping["term_bloom_fields"] = serde_json::json!(["message"]);
+        let mut fields = vec![
+            "message".to_string(),
+            "metadata".to_string(),
+            "_dynamic".to_string(),
+        ];
+        for idx in 0..17 {
+            let name = format!("text{idx}");
+            mapping["field_mappings"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"name": name, "type": "text"}));
+            fields.push(name);
+        }
+        mapping["term_bloom_fields"] = serde_json::json!(fields);
         let mapper: DocMapper = serde_json::from_value(mapping.clone())?;
-        assert_eq!(
-            mapper.term_bloom_fields(),
-            &BTreeSet::from(["message".to_string()])
-        );
+        let expected = fields.into_iter().collect();
+        assert_eq!(mapper.term_bloom_fields(), &expected);
         let restored: DocMapper = serde_json::from_value(serde_json::to_value(mapper)?)?;
-        assert_eq!(
-            restored.term_bloom_fields(),
-            &BTreeSet::from(["message".to_string()])
-        );
-        for field in ["metadata", "stored", "missing"] {
+        assert_eq!(restored.term_bloom_fields(), &expected);
+
+        for field in ["numeric", "stored", "missing"] {
             mapping["term_bloom_fields"] = serde_json::json!([field]);
             assert!(serde_json::from_value::<DocMapper>(mapping.clone()).is_err());
         }
+        mapping["mode"] = serde_json::json!("strict");
+        mapping["term_bloom_fields"] = serde_json::json!(["_dynamic"]);
+        assert!(serde_json::from_value::<DocMapper>(mapping).is_err());
         Ok(())
     }
 
