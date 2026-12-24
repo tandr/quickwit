@@ -42,9 +42,9 @@ use quickwit_proto::search::{
 };
 use quickwit_proto::types::SplitId;
 use quickwit_query::query_ast::{
-    BoolQuery, CacheNode, HitSet, MarkAutomatonCacheMisses, PredicateCache, PredicateCacheInjector,
-    QueryAst, QueryAstTransformer, QueryAstVisitorMut, RangeQuery, TermQuery,
-    get_or_compile_cached_fst_regex, wrap_automaton_predicates,
+    BoolQuery, CacheNode, HitSet, LiteralInfix, MarkAutomatonCacheMisses, PredicateCache,
+    PredicateCacheInjector, QueryAst, QueryAstTransformer, QueryAstVisitorMut, RangeQuery,
+    TermQuery, get_or_compile_cached_fst_regex, wrap_automaton_predicates,
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
@@ -702,17 +702,23 @@ async fn warm_up_automatons(
                             result
                         }))
                     };
-                    let bitset = inv_idx
-                        .create_bitset_for_automaton(
-                            automaton,
-                            segment_reader.max_doc(),
-                            timed_executor,
-                        )
-                        .await
-                        .map_err(|error| {
-                            SearchError::from(error)
-                                .with_context("failed to build automaton hitset")
-                        })?;
+                    let infix = warmup
+                        .literal_infix
+                        .as_deref()
+                        .and_then(|literal| LiteralInfix::new(&automaton.prefix, literal));
+                    let max_doc = segment_reader.max_doc();
+                    let bitset = if let Some(infix) = infix {
+                        inv_idx
+                            .create_bitset_for_automaton(infix, max_doc, timed_executor)
+                            .await
+                    } else {
+                        inv_idx
+                            .create_bitset_for_automaton(automaton, max_doc, timed_executor)
+                            .await
+                    }
+                    .map_err(|error| {
+                        SearchError::from(error).with_context("failed to build automaton hitset")
+                    })?;
                     let (hits, cpu_time) = crate::search_thread_pool()
                         .run_cpu_intensive_with_priority(priority, move || {
                             let start = Instant::now();
@@ -3334,6 +3340,7 @@ mod tests {
         let doc_mapper = builder.try_build().unwrap();
         for (pattern, wildcard, expected_docs) in [
             ("a.*", "a*", vec![0, 2]),
+            (".*pri.*", "*PRI*", vec![0, 2]),
             ("z.*", "z*", vec![]),
             (".*", "*", vec![0, 1, 2, 3]),
         ] {
@@ -3414,6 +3421,98 @@ mod tests {
                 );
                 // Rebuilding through CacheFillerWeight would attempt another write.
                 assert_eq!(cache.writes.load(Ordering::Relaxed), expected_writes);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_literal_infix_warmup_matches_direct_search() {
+        use tantivy::{DocSet, TERMINATED};
+
+        let mapper: DocMapper = serde_json::from_str(
+            r#"{
+            "mode": "dynamic",
+            "dynamic_mapping": {"tokenizer": "lowercase"},
+            "field_mappings": [{"name": "body", "type": "text", "tokenizer": "lowercase"}]
+        }"#,
+        )
+        .unwrap();
+        let mut index = Index::create_in_ram(mapper.schema());
+        index.set_tokenizers(mapper.tokenizer_manager().tantivy_manager().clone());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        for value in ["AAAB.É", "aab.é\n", "\naab.é", "unrelated"] {
+            let input =
+                serde_json::json!({"body": value, "custom": {"name":value, "other":"aab.é"}});
+            let (_, doc) = mapper
+                .doc_from_json_obj(input.as_object().unwrap().clone(), 0)
+                .unwrap();
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let cache = SearcherContext::for_test().predicate_cache.clone();
+        for field in ["body", "custom.name"] {
+            for (value, literal, expected) in [
+                ("*AAB.É*", Some("aab.é"), vec![0]),
+                ("*absent*", Some("absent"), vec![]),
+                (r"*AAB\.É*", None, vec![0]),
+                ("*aa?.é*", None, vec![0]),
+            ] {
+                let query: QueryAst = quickwit_query::query_ast::WildcardQuery {
+                    field: field.to_string(),
+                    value: value.to_string(),
+                    lenient: false,
+                    case_insensitive: false,
+                }
+                .into();
+                let (direct, plan) = mapper.query(mapper.schema(), query.clone(), false).unwrap();
+                assert!(
+                    plan.automatons_grouped_by_field
+                        .values()
+                        .flat_map(|a| a.values())
+                        .all(|entry| entry.warm_postings && entry.literal_infix.is_none())
+                );
+                let direct_hits = searcher
+                    .search(&direct, &tantivy::collector::DocSetCollector)
+                    .unwrap();
+                let mut query = wrap_automaton_predicates(query).unwrap();
+                MarkAutomatonCacheMisses {
+                    cache: cache.clone(),
+                    split_id: "split",
+                }
+                .visit(&mut query)
+                .unwrap();
+                let (_, plan, _) = mapper.query_and_ast(mapper.schema(), query, false).unwrap();
+                let entry = plan
+                    .automatons_grouped_by_field
+                    .values()
+                    .flat_map(|a| a.values())
+                    .next()
+                    .unwrap();
+                assert_eq!(entry.literal_infix.as_deref(), literal);
+                let hits = warm_up_automatons(
+                    &searcher,
+                    &plan,
+                    cache.clone(),
+                    "split",
+                    Priority::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+                let (_, mut hits) = hits.into_values().next().unwrap();
+                let mut docs = Vec::new();
+                while hits.doc() != TERMINATED {
+                    docs.push(hits.doc());
+                    hits.advance();
+                }
+                assert_eq!(docs, expected, "{field} {value}");
+                assert_eq!(
+                    direct_hits,
+                    docs.into_iter()
+                        .map(|doc| tantivy::DocAddress::new(0, doc))
+                        .collect()
+                );
             }
         }
     }
@@ -3523,6 +3622,7 @@ mod tests {
                     quickwit_doc_mapper::AutomatonWarmup {
                         warm_postings: true,
                         cache_keys: HashSet::from(["combined-key".to_string()]),
+                        literal_infix: None,
                     },
                 )]),
             )]),

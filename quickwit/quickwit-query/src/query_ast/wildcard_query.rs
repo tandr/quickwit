@@ -108,6 +108,17 @@ fn sub_query_parts_to_regex(
 }
 
 impl WildcardQuery {
+    /// Use the field-normalized literal. Only the regex escaper can add backslashes
+    /// to an unescaped, single-literal wildcard.
+    pub fn literal_infix(&self, regex: &str) -> Option<String> {
+        let raw = self.value.strip_prefix('*')?.strip_suffix('*')?;
+        if self.case_insensitive || raw.is_empty() || raw.contains(['*', '?', '\\', '\n']) {
+            return None;
+        }
+        let escaped = regex.strip_prefix(".*")?.strip_suffix(".*")?;
+        Some(escaped.replace('\\', ""))
+    }
+
     pub fn to_regex(
         &self,
         schema: &TantivySchema,

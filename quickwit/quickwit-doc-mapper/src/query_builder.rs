@@ -346,7 +346,10 @@ impl<'a, 'b: 'a> QueryAstVisitor<'a> for ExtractPrefixTermRangesAndAutomatons<'b
                 Err(e) => return Err(e),
             };
 
-        let warmup = self.predicate_warmup(&QueryAst::Wildcard(wildcard_query.clone()))?;
+        let mut warmup = self.predicate_warmup(&QueryAst::Wildcard(wildcard_query.clone()))?;
+        if self.cache_predicates {
+            warmup.literal_infix = wildcard_query.literal_infix(&regex);
+        }
         self.add_automaton_warmup(field, Automaton::Regex(path, regex), warmup);
         Ok(())
     }
@@ -651,6 +654,7 @@ mod test {
                         AutomatonWarmup {
                             warm_postings: true,
                             cache_keys: cache_keys.clone(),
+                            literal_infix: None,
                         }
                     )]),
                 )])

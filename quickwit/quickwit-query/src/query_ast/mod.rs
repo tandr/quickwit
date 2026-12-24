@@ -26,6 +26,7 @@ mod cache_node;
 mod calc_field_query;
 mod field_presence;
 mod full_text_query;
+mod literal_infix;
 mod phrase_prefix_query;
 mod query_features;
 mod range_query;
@@ -48,6 +49,7 @@ pub use cache_node::{
 pub use calc_field_query::CalcFieldQuery;
 pub use field_presence::FieldPresenceQuery;
 pub use full_text_query::{FullTextMode, FullTextParams, FullTextQuery};
+pub use literal_infix::LiteralInfix;
 pub use phrase_prefix_query::PhrasePrefixQuery;
 pub use query_features::QueryFeatureCounts;
 pub use range_query::RangeQuery;

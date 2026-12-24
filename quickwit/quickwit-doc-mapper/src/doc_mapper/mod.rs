@@ -95,6 +95,8 @@ pub struct AutomatonWarmup {
     /// Build a hitset by streaming term blocks and postings, and record it under these
     /// serialized predicate cache keys.
     pub cache_keys: HashSet<String>,
+    /// Normalized literal of a *literal* wildcard sharing this hitset.
+    pub literal_infix: Option<String>,
 }
 
 impl AutomatonWarmup {
@@ -103,6 +105,7 @@ impl AutomatonWarmup {
         Self {
             warm_postings: true,
             cache_keys: HashSet::new(),
+            literal_infix: None,
         }
     }
 
@@ -112,6 +115,7 @@ impl AutomatonWarmup {
         Self {
             warm_postings: false,
             cache_keys,
+            literal_infix: None,
         }
     }
 
@@ -119,6 +123,7 @@ impl AutomatonWarmup {
     pub(crate) fn merge(&mut self, other: Self) {
         self.warm_postings |= other.warm_postings;
         self.cache_keys.extend(other.cache_keys);
+        self.literal_infix = self.literal_infix.take().or(other.literal_infix);
     }
 }
 
@@ -858,6 +863,7 @@ mod tests {
                     AutomatonWarmup {
                         warm_postings: true,
                         cache_keys: HashSet::from(["regex".to_string(), "wildcard".to_string(),]),
+                        literal_infix: None,
                     },
                 )]),
             )])
