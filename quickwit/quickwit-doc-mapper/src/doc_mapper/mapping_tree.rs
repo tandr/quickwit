@@ -1281,6 +1281,10 @@ fn build_mapping_from_field_type<'a>(
     let field_name = field_name_for_field_path(field_path);
     match field_mapping_type {
         FieldMappingType::Text(options, cardinality) => {
+            anyhow::ensure!(
+                !options.suffix_block_index || options.indexing_options.is_some(),
+                "suffix_block_index requires indexed text on field `{field_name}`"
+            );
             if let Some(output_format) = &options.output_format {
                 output_format
                     .validate_for(Type::Str)
