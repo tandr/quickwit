@@ -12,7 +12,7 @@ RUN touch .gitignore_for_build_directory \
 
 FROM rust:bookworm@sha256:b5efaabfd787a695d2e46b37d3d9c54040e11f4c10bc2e714bbadbfcc0cd6c39 AS bin-builder
 
-ARG CARGO_FEATURES=release-feature-set
+ARG CARGO_FEATURES=search-release
 ARG CARGO_PROFILE=release
 ARG QW_COMMIT_DATE
 ARG QW_COMMIT_HASH
@@ -48,7 +48,7 @@ RUN echo "Building workspace with feature(s) '$CARGO_FEATURES' and profile '$CAR
     && RUSTFLAGS="--cfg tokio_unstable" \
     cargo build --locked \
     -p quickwit-cli \
-    --features $CARGO_FEATURES \
+    --features "$CARGO_FEATURES" \
     --bin quickwit \
     $(test "$CARGO_PROFILE" = "release" && echo "--release") \
     && echo "Copying binaries to /quickwit/bin" \
@@ -65,6 +65,7 @@ LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apt-get -y update \
     && apt-get -y install ca-certificates \
+    libgcc-s1 \
     libssl3 \
     && rm -rf /var/lib/apt/lists/*
 
@@ -72,6 +73,7 @@ WORKDIR /quickwit
 RUN mkdir config qwdata
 COPY --from=bin-builder /quickwit/bin/quickwit /usr/local/bin/quickwit
 COPY --from=bin-builder /quickwit/config/quickwit.yaml /quickwit/config/quickwit.yaml
+COPY LICENSE LICENSE-3rdparty.csv /usr/share/doc/quickwit/
 
 ENV QW_CONFIG=/quickwit/config/quickwit.yaml
 ENV QW_DATA_DIR=/quickwit/qwdata
