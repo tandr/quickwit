@@ -42,9 +42,9 @@ use quickwit_proto::search::{
 };
 use quickwit_proto::types::SplitId;
 use quickwit_query::query_ast::{
-    BoolQuery, CacheNode, HitSet, LiteralInfix, MarkAutomatonCacheMisses, PredicateCache,
-    PredicateCacheInjector, QueryAst, QueryAstTransformer, QueryAstVisitorMut, RangeQuery,
-    TermQuery, get_or_compile_cached_fst_regex, wrap_automaton_predicates,
+    BoolQuery, CacheNode, HitSet, MarkAutomatonCacheMisses, PredicateCache, PredicateCacheInjector,
+    QueryAst, QueryAstTransformer, QueryAstVisitorMut, RangeQuery, TermQuery,
+    get_or_compile_cached_fst_regex, wrap_automaton_predicates,
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
@@ -702,23 +702,23 @@ async fn warm_up_automatons(
                             result
                         }))
                     };
-                    let infix = warmup
-                        .literal_infix
-                        .as_deref()
-                        .and_then(|literal| LiteralInfix::new(&automaton.prefix, literal));
+                    let matcher = warmup
+                        .literal_wildcard
+                        .as_ref()
+                        .map(|literal| literal.matcher(automaton.prefix.clone()));
                     let max_doc = segment_reader.max_doc();
-                    let bitset = if let Some(infix) = infix {
-                        inv_idx
-                            .create_bitset_for_automaton(infix, max_doc, timed_executor)
-                            .await
-                    } else {
-                        inv_idx
-                            .create_bitset_for_automaton(automaton, max_doc, timed_executor)
-                            .await
-                    }
-                    .map_err(|error| {
-                        SearchError::from(error).with_context("failed to build automaton hitset")
-                    })?;
+                    let bitset = inv_idx
+                        .create_bitset_for_matching_terms(
+                            automaton,
+                            matcher,
+                            max_doc,
+                            timed_executor,
+                        )
+                        .await
+                        .map_err(|error| {
+                            SearchError::from(error)
+                                .with_context("failed to build automaton hitset")
+                        })?;
                     let (hits, cpu_time) = crate::search_thread_pool()
                         .run_cpu_intensive_with_priority(priority, move || {
                             let start = Instant::now();
@@ -3426,7 +3426,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_literal_infix_warmup_matches_direct_search() {
+    async fn test_literal_wildcard_warmup_matches_direct_search() {
+        use quickwit_query::query_ast::LiteralWildcard::{Infix, Suffix};
         use tantivy::{DocSet, TERMINATED};
 
         let mapper: DocMapper = serde_json::from_str(
@@ -3453,8 +3454,10 @@ mod tests {
         let cache = SearcherContext::for_test().predicate_cache.clone();
         for field in ["body", "custom.name"] {
             for (value, literal, expected) in [
-                ("*AAB.É*", Some("aab.é"), vec![0]),
-                ("*absent*", Some("absent"), vec![]),
+                ("*AAB.É*", Some(Infix("aab.é".into())), vec![0]),
+                ("*AAB.É", Some(Suffix("aab.é".into())), vec![0]),
+                ("*absent*", Some(Infix("absent".into())), vec![]),
+                ("*absent", Some(Suffix("absent".into())), vec![]),
                 (r"*AAB\.É*", None, vec![0]),
                 ("*aa?.é*", None, vec![0]),
             ] {
@@ -3470,7 +3473,7 @@ mod tests {
                     plan.automatons_grouped_by_field
                         .values()
                         .flat_map(|a| a.values())
-                        .all(|entry| entry.warm_postings && entry.literal_infix.is_none())
+                        .all(|entry| entry.warm_postings && entry.literal_wildcard.is_none())
                 );
                 let direct_hits = searcher
                     .search(&direct, &tantivy::collector::DocSetCollector)
@@ -3489,7 +3492,7 @@ mod tests {
                     .flat_map(|a| a.values())
                     .next()
                     .unwrap();
-                assert_eq!(entry.literal_infix.as_deref(), literal);
+                assert_eq!(entry.literal_wildcard, literal);
                 let hits = warm_up_automatons(
                     &searcher,
                     &plan,
@@ -3622,7 +3625,7 @@ mod tests {
                     quickwit_doc_mapper::AutomatonWarmup {
                         warm_postings: true,
                         cache_keys: HashSet::from(["combined-key".to_string()]),
-                        literal_infix: None,
+                        literal_wildcard: None,
                     },
                 )]),
             )]),

@@ -19,6 +19,7 @@ cpu-time = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
 lru = { workspace = true }
+memchr = { workspace = true }
 regex = { workspace = true }
 regex-syntax = { workspace = true }
 serde = { workspace = true }

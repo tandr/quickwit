@@ -8129,6 +8129,7 @@ dependencies = [
  "futures",
  "hex",
  "lru 0.19.0",
+ "memchr",
  "proptest",
  "quickwit-common",
  "quickwit-datetime",

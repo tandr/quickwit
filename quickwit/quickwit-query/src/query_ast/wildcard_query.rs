@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tantivy::Term;
 use tantivy::schema::{Field, FieldType, Schema as TantivySchema};
 
-use super::{BuildTantivyAst, QueryAst};
+use super::{BuildTantivyAst, LiteralWildcard, QueryAst};
 use crate::query_ast::{AutomatonQuery, BuildTantivyAstContext, JsonPathPrefix, TantivyQueryAst};
 use crate::tokenizers::TokenizerManager;
 use crate::{InvalidQuery, find_field_or_hit_dynamic};
@@ -108,15 +108,33 @@ fn sub_query_parts_to_regex(
 }
 
 impl WildcardQuery {
-    /// Use the field-normalized literal. Only the regex escaper can add backslashes
-    /// to an unescaped, single-literal wildcard.
-    pub fn literal_infix(&self, regex: &str) -> Option<String> {
-        let raw = self.value.strip_prefix('*')?.strip_suffix('*')?;
-        if self.case_insensitive || raw.is_empty() || raw.contains(['*', '?', '\\', '\n']) {
+    /// Recover the normalized literal from the compiled pattern for simple wildcards.
+    pub fn literal_wildcard(&self, regex: &str) -> Option<LiteralWildcard> {
+        let raw = self.value.strip_prefix('*')?;
+        let (value, infix) = raw
+            .strip_suffix('*')
+            .map_or((raw, false), |value| (value, true));
+        if self.case_insensitive || value.is_empty() || value.contains(['*', '?', '\\', '\n']) {
             return None;
         }
-        let escaped = regex.strip_prefix(".*")?.strip_suffix(".*")?;
-        Some(escaped.replace('\\', ""))
+
+        let mut escaped = regex.strip_prefix(".*")?;
+        if infix {
+            escaped = escaped.strip_suffix(".*")?;
+        }
+        let mut chars = escaped.chars();
+        let mut literal = String::with_capacity(escaped.len());
+        while let Some(c) = chars.next() {
+            literal.push(if c == '\\' { chars.next()? } else { c });
+        }
+        if literal.is_empty() || literal.contains('\n') {
+            return None;
+        }
+        Some(if infix {
+            LiteralWildcard::Infix(literal)
+        } else {
+            LiteralWildcard::Suffix(literal)
+        })
     }
 
     pub fn to_regex(
