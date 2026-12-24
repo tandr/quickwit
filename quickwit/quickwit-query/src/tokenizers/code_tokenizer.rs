@@ -32,6 +32,11 @@ pub struct CodeTokenizer {
 }
 
 impl CodeTokenizer {
+    /// Alphabetic characters such as Ⅳ take precedence even when Unicode also marks them numeric.
+    pub(super) fn is_numeric(c: char) -> bool {
+        get_char_type(c) == CharType::Numeric
+    }
+
     /// When hex support is enabled, the tokenizer tries to keep group of hexadecimal digits as one
     /// token, instead of splitting them in groups of letters and numbers.
     pub fn with_hex_support() -> Self {

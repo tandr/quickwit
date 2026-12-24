@@ -32,6 +32,26 @@ fn analyze(text: &str, email_aliases: bool) -> Vec<Token> {
 }
 
 #[test]
+fn test_word_delimiter_roman_numeral_is_alphabetic() {
+    let mut splitter = CodeTokenizer::default();
+    let mut parts = Vec::new();
+    for (split_on_case_change, split_on_numerics, expected) in [
+        (false, true, vec!["abcⅣ", "9", "ⅣAbc"]),
+        (true, false, vec!["abc", "Ⅳ9", "Ⅳ", "Abc"]),
+    ] {
+        let filter = WordDelimiterGraphFilter {
+            split_on_case_change,
+            split_on_numerics,
+            ..Default::default()
+        };
+        let text = "abcⅣ9 ⅣAbc";
+        filter.split(text, &mut splitter, &mut parts);
+        let words: Vec<_> = parts.drain(..).map(|range| &text[range]).collect();
+        assert_eq!(words, expected);
+    }
+}
+
+#[test]
 fn test_word_delimiter_graph_edges() {
     let tokens = analyze("  MariaHesus42xmas HTTPŻaba2", false);
     let edges: Vec<_> = tokens

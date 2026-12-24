@@ -61,8 +61,8 @@ impl WordDelimiterGraphFilter {
                 && let Some(previous) = parts.last_mut()
                 && previous.end == part.start
             {
-                let numeric = text[..previous.end].ends_with(char::is_numeric)
-                    || text[part.start..].starts_with(char::is_numeric);
+                let numeric = text[..previous.end].ends_with(CodeTokenizer::is_numeric)
+                    || text[part.start..].starts_with(CodeTokenizer::is_numeric);
                 if (numeric && !self.split_on_numerics) || (!numeric && !self.split_on_case_change)
                 {
                     previous.end = part.end;
