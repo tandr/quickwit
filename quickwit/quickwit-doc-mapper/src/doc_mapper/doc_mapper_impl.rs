@@ -29,7 +29,7 @@ use tantivy::query::Query;
 use tantivy::schema::{Field, FieldType, INDEXED, OwnedValue as TantivyValue, STORED, Schema};
 
 use super::DocMapperBuilder;
-use super::field_mapping_entry::{QuickwitTextOptions, RAW_TOKENIZER_NAME};
+use super::field_mapping_entry::{QuickwitJsonOptions, QuickwitTextOptions, RAW_TOKENIZER_NAME};
 use super::field_presence::populate_field_presence;
 use super::tantivy_val_to_json::tantivy_value_to_json;
 use crate::doc_mapper::mapping_tree::{
@@ -171,6 +171,7 @@ impl TryFrom<DocMapperBuilder> for DocMapper {
         let doc_mapping = builder.doc_mapping;
 
         let dynamic_field = if let Mode::Dynamic(json_options) = &doc_mapping.mode {
+            json_options.validate_block_indexes(DYNAMIC_FIELD_NAME)?;
             Some(schema_builder.add_json_field(DYNAMIC_FIELD_NAME, json_options.clone()))
         } else {
             None
@@ -709,30 +710,41 @@ impl DocMapper {
         self.tag_field_names.clone()
     }
 
-    /// Physical text field names configured to build suffix block indexes.
+    /// Physical text and JSON field names configured to build suffix block indexes.
     pub fn suffix_block_fields(&self) -> BTreeSet<String> {
-        self.block_index_fields(|options| options.suffix_block_index)
+        self.block_index_fields(
+            |options| options.suffix_block_index,
+            |options| options.suffix_block_index,
+        )
     }
 
-    /// Physical text field names configured to build substring block indexes.
+    /// Physical text and JSON field names configured to build substring block indexes.
     pub fn substring_block_fields(&self) -> BTreeSet<String> {
-        self.block_index_fields(|options| options.substring_block_index)
+        self.block_index_fields(
+            |options| options.substring_block_index,
+            |options| options.substring_block_index,
+        )
     }
 
     fn block_index_fields(
         &self,
-        enabled: impl Fn(&QuickwitTextOptions) -> bool,
+        text_enabled: impl Fn(&QuickwitTextOptions) -> bool,
+        json_enabled: impl Fn(&QuickwitJsonOptions) -> bool,
     ) -> BTreeSet<String> {
         self.schema
             .fields()
             .filter_map(|(_, entry)| {
                 let name = entry.name();
-                match self.field_mappings.find_field_mapping_type(name) {
-                    Some(FieldMappingType::Text(options, _)) if enabled(&options) => {
-                        Some(name.to_owned())
+                let enabled = if name == DYNAMIC_FIELD_NAME {
+                    matches!(&self.mode, Mode::Dynamic(options) if json_enabled(options))
+                } else {
+                    match self.field_mappings.find_field_mapping_type(name) {
+                        Some(FieldMappingType::Text(options, _)) => text_enabled(&options),
+                        Some(FieldMappingType::Json(options, _)) => json_enabled(&options),
+                        _ => false,
                     }
-                    _ => None,
-                }
+                };
+                enabled.then(|| name.to_owned())
             })
             .collect()
     }
@@ -1816,6 +1828,57 @@ mod tests {
         };
         assert_eq!(json_opt.is_indexed(), false);
         default_doc_mapper.default_search_field_names.is_empty();
+    }
+
+    #[test]
+    fn test_json_wildcard_block_mapping() {
+        let mapping = serde_json::json!({
+            "dynamic_mapping": {"suffix_block_index": true, "substring_block_index": true},
+            "field_mappings": [
+                {"name": "meta", "type": "json", "substring_block_index": true},
+                {"name": "items", "type": "array<json>", "suffix_block_index": true},
+                {"name": "disabled", "type": "json"}
+            ]
+        });
+        let mapper: DocMapper = serde_json::from_value(mapping.clone()).unwrap();
+        let defaults: DocMapper = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(defaults.suffix_block_fields().is_empty());
+        assert!(defaults.substring_block_fields().is_empty());
+        let effective = serde_json::to_value(&mapper).unwrap();
+        let disabled = effective["field_mappings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["name"] == "disabled")
+            .unwrap();
+        assert!(disabled.get("suffix_block_index").is_none());
+        assert!(disabled.get("substring_block_index").is_none());
+        let round_trip: DocMapper = serde_json::from_value(effective).unwrap();
+        for mapper in [mapper, round_trip] {
+            assert_eq!(
+                mapper.suffix_block_fields(),
+                [DYNAMIC_FIELD_NAME.to_string(), "items".to_string()].into()
+            );
+            assert_eq!(
+                mapper.substring_block_fields(),
+                [DYNAMIC_FIELD_NAME.to_string(), "meta".to_string()].into()
+            );
+        }
+        for option in ["suffix_block_index", "substring_block_index"] {
+            let mut unindexed = mapping.clone();
+            unindexed["dynamic_mapping"] = serde_json::json!({"indexed": false});
+            unindexed["dynamic_mapping"][option] = true.into();
+            let error = serde_json::from_value::<DocMapper>(unindexed).unwrap_err();
+            assert!(error.to_string().contains(option));
+
+            let mut unindexed = mapping.clone();
+            let mut field =
+                serde_json::json!({"name": "unindexed", "type": "json", "indexed": false});
+            field[option] = true.into();
+            unindexed["field_mappings"][0] = field;
+            let error = serde_json::from_value::<DocMapper>(unindexed).unwrap_err();
+            assert!(error.to_string().contains(option));
+        }
     }
 
     #[test]

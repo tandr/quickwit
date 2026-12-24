@@ -52,6 +52,10 @@ pub(super) fn write_suffix_blocks(
         }
         Ok(())
     })?;
+    // A JSON dictionary may contain indexed values but no nonempty strings.
+    if pairs.is_empty() && runs.is_empty() {
+        return Ok(None);
+    }
 
     let mut output = NamedTempFile::new_in(scratch_dir)?;
     let writer = BufWriter::new(output.as_file_mut());

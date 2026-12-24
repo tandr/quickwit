@@ -247,7 +247,12 @@ fn build_auxiliary_files(
             continue;
         };
         let entry = segment.schema().get_field_entry(field);
-        if !entry.is_indexed() || !matches!(entry.field_type(), FieldType::Str(_)) {
+        if !entry.is_indexed()
+            || !matches!(
+                entry.field_type(),
+                FieldType::Str(_) | FieldType::JsonObject(_)
+            )
+        {
             continue;
         }
         let _guard = ctx.protect_zone();

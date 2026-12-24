@@ -720,6 +720,12 @@ pub struct QuickwitJsonOptions {
     )]
     /// Options for indexing text in a Json field.
     pub indexing_options: Option<TextIndexingOptions>,
+    /// Whether to build a block index for literal suffix searches on string values.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suffix_block_index: bool,
+    /// Whether to build a block index for literal substring searches on string values.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub substring_block_index: bool,
     /// If true, the field will be stored in the doc store.
     #[serde(default = "true_fn")]
     pub stored: bool,
@@ -735,6 +741,18 @@ pub struct QuickwitJsonOptions {
 }
 
 impl QuickwitJsonOptions {
+    pub(crate) fn validate_block_indexes(&self, field_name: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.suffix_block_index || self.indexing_options.is_some(),
+            "suffix_block_index requires indexed JSON on field `{field_name}`"
+        );
+        anyhow::ensure!(
+            !self.substring_block_index || self.indexing_options.is_some(),
+            "substring_block_index requires indexed JSON on field `{field_name}`"
+        );
+        Ok(())
+    }
+
     /// Build a default QuickwitJsonOptions for dynamic fields.
     pub fn default_dynamic() -> Self {
         QuickwitJsonOptions {
@@ -749,6 +767,8 @@ impl Default for QuickwitJsonOptions {
         QuickwitJsonOptions {
             description: None,
             indexing_options: Some(TextIndexingOptions::default_json()),
+            suffix_block_index: false,
+            substring_block_index: false,
             stored: true,
             expand_dots: true,
             fast: FastFieldOptions::default(),
@@ -2165,7 +2185,7 @@ mod tests {
             indexing_options: Some(TextIndexingOptions::default_json()),
             stored: true,
             fast: FastFieldOptions::Disabled,
-            expand_dots: true,
+            ..QuickwitJsonOptions::default()
         };
         assert_eq!(&field_mapping_entry.name, "my_json_field");
         assert!(
@@ -2219,6 +2239,7 @@ mod tests {
             stored: false,
             expand_dots: true,
             fast: FastFieldOptions::Disabled,
+            ..QuickwitJsonOptions::default()
         };
         assert_eq!(&field_mapping_entry.name, "my_json_field_multi");
         assert!(
