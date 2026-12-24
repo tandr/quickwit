@@ -495,9 +495,17 @@ Stored primitive types are inferred from the JSON value types using the followin
 | `fast`     | Whether value is stored in a fast field. The default behaviour for text in the JSON is to store the text unchanged. A normalizer can be configured via `normalizer: lowercase`. ([See normalizers](#description-of-available-normalizers)) for a list of available normalizers. | `false` |
 | `tokenizer` | **Only affects strings in the json object**. Name of the `Tokenizer`, choices between `raw`, `default`, `en_stem` and `chinese_compatible` | `raw` |
 | `record`    | **Only affects strings in the json object**. Describes the amount of information indexed, choices between `basic`, `freq` and `position` | `basic` |
+| `suffix_block_index` | Build a block index for unscored literal suffix wildcards such as `metadata.label:*example`. Requires an indexed JSON field. | `false` |
+| `substring_block_index` | Build a block index for unscored literal substring wildcards such as `metadata.label:*example*`. Requires an indexed JSON field. | `false` |
 | `expand_dots`    | If true, json keys containing a `.` should be expanded. For instance, if `expand_dots` is set to true, `{"k8s.node.id": "node-2"}` will be indexed as if it was `{"k8s": {"node": {"id": "node2"}}}`. The benefit is that escaping the `.` will not be required at query time. In other words, `k8s.node.id:node2` will match the document. This does not impact the way the document is stored.  | `true` |
 
 Note that the `tokenizer` and the `record` have the same definition and the same effect as for the text field.
+
+The block index options also apply to `array<json>` and to unmapped fields
+when configured in `dynamic_mapping`. The indexes store candidates shared
+across the string values of all paths in each JSON field. Searches still check
+the requested path and match the wildcard against the indexed string tokens.
+Splits without these optional indexes use the ordinary search path.
 
 To search into a json object, one then needs to extend the field name with the path that will lead to the target value.
 

@@ -324,6 +324,7 @@ pub async fn test_metastore_update_doc_mapping<
         indexing_options: None,
         expand_dots: false,
         fast: Default::default(),
+        ..QuickwitJsonOptions::default()
     };
 
     let initial = index_config.doc_mapping.clone();

@@ -59,7 +59,7 @@ use tantivy::collector::Collector;
 use tantivy::directory::FileSlice;
 use tantivy::fastfield::FastFieldReaders;
 use tantivy::index::SegmentId;
-use tantivy::schema::{Field, FieldType};
+use tantivy::schema::{Field, FieldType, Type};
 use tantivy::termdict::TermDictionary;
 use tantivy::{
     DateTime, Directory, Index, ReloadPolicy, Searcher, SegmentReader, TantivyError, Term,
@@ -647,12 +647,14 @@ async fn wildcard_block_candidates(
     dictionary: &TermDictionary,
 ) -> Option<(usize, Vec<u32>)> {
     let (directory, literal) = (directory?, literal?);
-    if !path_prefix.is_empty()
-        || !matches!(
-            segment.schema().get_field_entry(field).field_type(),
-            FieldType::Str(_)
-        )
-    {
+    let eligible = match segment.schema().get_field_entry(field).field_type() {
+        FieldType::Str(_) => path_prefix.is_empty(),
+        // Existing wildcard resolution includes the path terminator and string type.
+        // The indexes contain all string paths. The literal matcher checks this full prefix.
+        FieldType::JsonObject(_) => path_prefix.ends_with(&[0, Type::Str.to_code()]),
+        _ => false,
+    };
+    if !eligible {
         return None;
     }
     const BLOCK_INDEX_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -3522,8 +3524,18 @@ mod tests {
         let mut stream = dictionary.stream().unwrap();
         let mut suffixes = std::collections::BTreeSet::new();
         let mut builder = substring_blocks::SubstringBlockBuilder::new(1).unwrap();
+        let is_json = matches!(
+            segment.schema().get_field_entry(field).field_type(),
+            FieldType::JsonObject(_)
+        );
         while stream.advance() {
-            let term = stream.key();
+            let mut term = stream.key();
+            if is_json {
+                let path_end = term.iter().position(|&byte| byte == 0).unwrap();
+                term = term[path_end + 1..]
+                    .strip_prefix(&[Type::Str.to_code()])
+                    .unwrap_or_default();
+            }
             builder.add_term(0, term).unwrap();
             if let Some(ending) = EndingKey::new(std::str::from_utf8(term).unwrap()) {
                 suffixes.insert(ending);
@@ -3563,16 +3575,34 @@ mod tests {
             r#"{
             "mode": "dynamic",
             "dynamic_mapping": {"tokenizer": "lowercase"},
-            "field_mappings": [{"name": "body", "type": "text", "tokenizer": "lowercase"}]
+            "field_mappings": [
+                {"name": "body", "type": "text", "tokenizer": "lowercase"},
+                {"name": "meta", "type": "array<json>", "tokenizer": "lowercase", "expand_dots": false}
+            ]
         }"#,
         )
         .unwrap();
         let mut index = Index::create_in_ram(mapper.schema());
         index.set_tokenizers(mapper.tokenizer_manager().tantivy_manager().clone());
         let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
-        for value in ["AAAB.É", "aab.é\n", "\naab.é", "unrelated"] {
-            let input =
-                serde_json::json!({"body": value, "custom": {"name":value, "other":"aab.é"}});
+        for input in [
+            serde_json::json!({
+                "body": "AAAB.É",
+                "custom": {"name": ["AAAB.É", 23, null]},
+                "meta": [{"k8s.name": "AAAB.É"}, {"k8s.name": false}]
+            }),
+            serde_json::json!({
+                "body": "aab.é\n",
+                "custom": {"name": "aab.é\n", "other": "aab.é"},
+                "meta": [{"k8s": {"name": "AAAB.É"}}, {"k8s.name": 42}]
+            }),
+            serde_json::json!({
+                "body": "\naab.é",
+                "custom": {"name": "\naab.é"},
+                "meta": [{"k8s.name": "\naab.é"}]
+            }),
+            serde_json::json!({"body": "unrelated", "custom.name": ["AAAB.É", true]}),
+        ] {
             let (_, doc) = mapper
                 .doc_from_json_obj(input.as_object().unwrap().clone(), 0)
                 .unwrap();
@@ -3599,14 +3629,29 @@ mod tests {
                 Some((1, Vec::new()))
             );
         }
-        for field in ["body", "custom.name"] {
+        for (field, matching_docs) in [
+            ("body", vec![0]),
+            ("custom.name", vec![0, 3]),
+            ("custom.other", vec![1]),
+            ("custom.missing", vec![]),
+            (r"meta.k8s\.name", vec![0]),
+            ("meta.k8s.name", vec![1]),
+        ] {
             for (value, literal, expected) in [
-                ("*AAB.É*", Some(Infix("aab.é".into())), vec![0]),
-                ("*AAB.É", Some(Suffix("aab.é".into())), vec![0]),
-                ("*absent*", Some(Infix("absent".into())), vec![]),
-                ("*absent", Some(Suffix("absent".into())), vec![]),
-                (r"*AAB\.É*", None, vec![0]),
-                ("*aa?.é*", None, vec![0]),
+                (
+                    "*AAB.É*",
+                    Some(Infix("aab.é".into())),
+                    matching_docs.as_slice(),
+                ),
+                (
+                    "*AAB.É",
+                    Some(Suffix("aab.é".into())),
+                    matching_docs.as_slice(),
+                ),
+                ("*absent*", Some(Infix("absent".into())), &[]),
+                ("*absent", Some(Suffix("absent".into())), &[]),
+                (r"*AAB\.É*", None, matching_docs.as_slice()),
+                ("*aa?.é*", None, matching_docs.as_slice()),
             ] {
                 let query: QueryAst = quickwit_query::query_ast::WildcardQuery {
                     field: field.to_string(),
@@ -3633,13 +3678,33 @@ mod tests {
                 .visit(&mut query)
                 .unwrap();
                 let (_, plan, _) = mapper.query_and_ast(mapper.schema(), query, false).unwrap();
-                let entry = plan
-                    .automatons_grouped_by_field
-                    .values()
-                    .flat_map(|a| a.values())
-                    .next()
-                    .unwrap();
+                let (physical_field, automatons) =
+                    plan.automatons_grouped_by_field.iter().next().unwrap();
+                let (Automaton::Regex(path, _), entry) = automatons.iter().next().unwrap();
                 assert_eq!(entry.literal_wildcard, literal);
+                let directory = wildcard_test_sidecars(segment, *physical_field);
+                let inverted = segment.inverted_index(*physical_field).unwrap();
+                let candidate_blocks = wildcard_block_candidates(
+                    Some(&directory),
+                    segment,
+                    *physical_field,
+                    literal.as_ref(),
+                    path.as_deref().unwrap_or_default(),
+                    inverted.terms(),
+                )
+                .await;
+                let expected_blocks = literal.as_ref().map(|_| {
+                    if value.contains("absent") {
+                        vec![]
+                    } else {
+                        vec![0]
+                    }
+                });
+                assert_eq!(
+                    candidate_blocks,
+                    expected_blocks.map(|blocks| (1, blocks)),
+                    "{field} {value}"
+                );
                 let hits = warm_up_automatons(
                     &searcher,
                     &plan,
