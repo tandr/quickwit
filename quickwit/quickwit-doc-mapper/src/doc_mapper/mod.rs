@@ -22,6 +22,7 @@ mod mapping_tree;
 mod printf_format;
 mod tantivy_val_to_json;
 mod tokenizer_entry;
+mod unicode_whitespace_tokenizer;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;

@@ -68,6 +68,7 @@ impl PhrasePrefixQuery {
                     &self.phrase,
                     text_field_indexing,
                     tokenizer_manager,
+                    true,
                 )?;
                 (text_field_indexing, term_positions)
             }
@@ -85,6 +86,7 @@ impl PhrasePrefixQuery {
                     &self.phrase,
                     json_options,
                     tokenizer_manager,
+                    true,
                 )?;
                 (text_field_indexing, term_positions)
             }

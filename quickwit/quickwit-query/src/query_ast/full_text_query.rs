@@ -23,12 +23,12 @@ use tantivy::schema::{
     Field, FieldType, IndexRecordOption, JsonObjectOptions, Schema as TantivySchema,
     TextFieldIndexing,
 };
-use tantivy::tokenizer::{TextAnalyzer, TokenStream};
+use tantivy::tokenizer::TokenStream;
 
 use crate::query_ast::tantivy_query_ast::{TantivyBoolQuery, TantivyQueryAst};
 use crate::query_ast::utils::full_text_query;
 use crate::query_ast::{BuildTantivyAst, BuildTantivyAstContext, QueryAst};
-use crate::tokenizers::TokenizerManager;
+use crate::tokenizers::{TokenizerManager, gmail_address};
 use crate::{BooleanOperand, InvalidQuery, MatchAllOrNone, find_field_or_hit_dynamic};
 
 #[derive(Serialize, Deserialize, Debug, Eq, PartialEq, Clone)]
@@ -44,18 +44,59 @@ pub struct FullTextParams {
 }
 
 impl FullTextParams {
-    fn text_analyzer(
+    fn tokenize(
         &self,
+        text: &str,
         text_field_indexing: &TextFieldIndexing,
         tokenizer_manager: &TokenizerManager,
-    ) -> anyhow::Result<TextAnalyzer> {
+        phrase_prefix: bool,
+        make_term: impl Fn(&str) -> Term,
+    ) -> anyhow::Result<Vec<(usize, Term)>> {
         let tokenizer_name: &str = self
             .tokenizer
             .as_deref()
             .unwrap_or(text_field_indexing.tokenizer());
-        tokenizer_manager
+        let mut analyzer = tokenizer_manager
             .get_tokenizer(tokenizer_name)
-            .with_context(|| format!("no tokenizer named `{tokenizer_name}` is registered"))
+            .with_context(|| format!("no tokenizer named `{tokenizer_name}` is registered"))?;
+        let graph = tokenizer_manager.word_delimiter(tokenizer_name);
+        let normalized = if let Some(filter) = graph
+            && filter.email_aliases
+            && matches!(self.mode, FullTextMode::PhraseFallbackToIntersection)
+        {
+            gmail_address(text).filter(|alias| filter.accepts(alias))
+        } else {
+            None
+        };
+        let mut stream = analyzer.token_stream(normalized.as_deref().unwrap_or(text));
+        let mut tokens = Vec::new();
+        let mut next_position = 0;
+        stream.process(&mut |token| {
+            // Follow the first retained edge (original, joined run or component).
+            // Requiring stacked alternatives would turn a literal into a phrase or AND.
+            if graph.is_some() {
+                if token.position < next_position {
+                    return;
+                }
+                next_position = token.position + token.position_length;
+            }
+            tokens.push((token.position, make_term(&token.text)));
+        });
+        // A short final prefix can match longer indexed terms. Replay only to recover
+        // the last omitted edge, leaving any earlier filtered gaps in place.
+        if (phrase_prefix || matches!(self.mode, FullTextMode::BoolPrefix { .. }))
+            && let Some(mut prefix_analyzer) = tokenizer_manager.prefix_analyzer(tokenizer_name)
+        {
+            let mut last = None;
+            prefix_analyzer.token_stream(text).process(&mut |token| {
+                if token.position >= next_position {
+                    next_position = token.position + token.position_length;
+                    last = Some((token.position, make_term(&token.text)));
+                }
+            });
+            tokens.extend(last);
+        }
+        Ok(tokens)
     }
 
     pub(crate) fn tokenize_text_into_terms_json(
@@ -65,21 +106,26 @@ impl FullTextParams {
         text: &str,
         json_options: &JsonObjectOptions,
         tokenizer_manager: &TokenizerManager,
+        phrase_prefix: bool,
     ) -> anyhow::Result<Vec<(usize, Term)>> {
         let text_indexing_options = json_options
             .get_text_indexing_options()
             .with_context(|| format!("Json field text `{json_path}` is not indexed"))?;
-        let mut text_analyzer: TextAnalyzer =
-            self.text_analyzer(text_indexing_options, tokenizer_manager)?;
-        let mut token_stream = text_analyzer.token_stream(text);
-        let mut tokens = Vec::new();
-        token_stream.process(&mut |token| {
-            let mut term =
-                Term::from_field_json_path(field, json_path, json_options.is_expand_dots_enabled());
-            term.append_type_and_str(&token.text);
-            tokens.push((token.position, term));
-        });
-        Ok(tokens)
+        self.tokenize(
+            text,
+            text_indexing_options,
+            tokenizer_manager,
+            phrase_prefix,
+            |value| {
+                let mut term = Term::from_field_json_path(
+                    field,
+                    json_path,
+                    json_options.is_expand_dots_enabled(),
+                );
+                term.append_type_and_str(value);
+                term
+            },
+        )
     }
 
     pub(crate) fn tokenize_text_into_terms(
@@ -88,16 +134,15 @@ impl FullTextParams {
         text: &str,
         text_field_indexing: &TextFieldIndexing,
         tokenizer_manager: &TokenizerManager,
+        phrase_prefix: bool,
     ) -> anyhow::Result<Vec<(usize, Term)>> {
-        let mut text_analyzer: TextAnalyzer =
-            self.text_analyzer(text_field_indexing, tokenizer_manager)?;
-        let mut token_stream = text_analyzer.token_stream(text);
-        let mut tokens = Vec::new();
-        token_stream.process(&mut |token| {
-            let term: Term = Term::from_field_text(field, &token.text);
-            tokens.push((token.position, term));
-        });
-        Ok(tokens)
+        self.tokenize(
+            text,
+            text_field_indexing,
+            tokenizer_manager,
+            phrase_prefix,
+            |value| Term::from_field_text(field, value),
+        )
     }
 
     pub(crate) fn make_query(
@@ -108,7 +153,7 @@ impl FullTextParams {
         if terms.is_empty() {
             return Ok(self.zero_terms_query.into());
         }
-        if terms.len() == 1 {
+        if terms.len() == 1 && !matches!(self.mode, FullTextMode::BoolPrefix { .. }) {
             let term = terms.pop().unwrap().1;
             return Ok(TantivyTermQuery::new(term, IndexRecordOption::WithFreqs).into());
         }
@@ -275,6 +320,7 @@ impl FullTextQuery {
                         &self.text,
                         text_field_indexing,
                         tokenizer_manager,
+                        false,
                     )
                     .ok()?;
                 let (_pos, term) = terms.pop()?;
@@ -289,6 +335,7 @@ impl FullTextQuery {
                         &self.text,
                         json_options,
                         tokenizer_manager,
+                        false,
                     )
                     .ok()?;
                 let (_pos, term) = terms.pop()?;

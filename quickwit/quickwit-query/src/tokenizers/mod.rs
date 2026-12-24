@@ -16,6 +16,7 @@ mod chinese_compatible;
 mod code_tokenizer;
 mod tokenizer_manager;
 mod unicode_segmenter_tokenizer;
+mod word_delimiter_graph;
 
 use std::sync::LazyLock;
 
@@ -30,6 +31,8 @@ pub use self::tokenizer_manager::{
     LOWERCASE_TOKENIZER_NAME, RAW_TOKENIZER_NAME, TokenizerManager, VERBATIM_TOKENIZER_NAME,
 };
 pub use self::unicode_segmenter_tokenizer::UnicodeSegmenterTokenizer;
+pub use self::word_delimiter_graph::WordDelimiterGraphFilter;
+pub(crate) use self::word_delimiter_graph::gmail_address;
 
 pub const DEFAULT_REMOVE_TOKEN_LENGTH: usize = 255;
 

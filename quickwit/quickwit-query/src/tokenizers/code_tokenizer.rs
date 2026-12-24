@@ -72,17 +72,19 @@ enum AdvanceResult {
 }
 
 impl CodeTokenStream<'_> {
-    fn advance_inner(&mut self, enable_hex: bool) -> bool {
+    /// Splitters consuming only offsets can skip populating the text buffer.
+    pub(super) fn next_offsets(&mut self) -> Option<TokenOffsets> {
+        self.advance_inner(self.enable_hex)
+    }
+
+    fn advance_inner(&mut self, enable_hex: bool) -> Option<TokenOffsets> {
         // this is cheap, just a copy of a few ptrs and integers
         let checkpoint = self.chars.clone();
 
         while let Some((next_char_offset, next_char)) = self.chars.next() {
             match self.state.advance(next_char_offset, next_char, enable_hex) {
                 AdvanceResult::None => {}
-                AdvanceResult::Emit(token_offsets) => {
-                    self.update_token(token_offsets);
-                    return true;
-                }
+                AdvanceResult::Emit(token_offsets) => return Some(token_offsets),
                 AdvanceResult::Backtrack => {
                     self.chars = checkpoint;
                     self.state.reset();
@@ -95,19 +97,14 @@ impl CodeTokenStream<'_> {
 
         // No more chars.
         match self.state.finalize() {
-            AdvanceResult::None => {}
-            AdvanceResult::Emit(token_offsets) => {
-                self.update_token(token_offsets);
-                return true;
-            }
+            AdvanceResult::None => None,
+            AdvanceResult::Emit(token_offsets) => Some(token_offsets),
             AdvanceResult::Backtrack => {
                 self.chars = checkpoint;
                 self.state.reset();
-                return self.advance_inner(false);
+                self.advance_inner(false)
             }
         }
-
-        false
     }
 }
 
@@ -116,7 +113,11 @@ impl TokenStream for CodeTokenStream<'_> {
         self.token.text.clear();
         self.token.position = self.token.position.wrapping_add(1);
 
-        self.advance_inner(self.enable_hex)
+        let Some(offsets) = self.next_offsets() else {
+            return false;
+        };
+        self.update_token(offsets);
+        true
     }
 
     fn token(&self) -> &Token {

@@ -20,6 +20,7 @@ use tantivy::tokenizer::{
     TokenizerManager as TantivyTokenizerManager,
 };
 
+use super::WordDelimiterGraphFilter;
 use crate::DEFAULT_REMOVE_TOKEN_LENGTH;
 
 pub const RAW_TOKENIZER_NAME: &str = "raw";
@@ -32,7 +33,13 @@ const RAW_LOWERCASE_TOKENIZER_NAME: &str = "raw_lowercase";
 #[derive(Clone)]
 pub struct TokenizerManager {
     inner: TantivyTokenizerManager,
-    is_lowercaser: Arc<RwLock<HashMap<String, bool>>>,
+    settings: Arc<RwLock<HashMap<String, TokenizerSettings>>>,
+}
+
+struct TokenizerSettings {
+    does_lowercasing: bool,
+    word_delimiter: Option<WordDelimiterGraphFilter>,
+    prefix_analyzer: Option<TextAnalyzer>,
 }
 
 impl TokenizerManager {
@@ -40,7 +47,7 @@ impl TokenizerManager {
     pub fn new() -> Self {
         let this = Self {
             inner: TantivyTokenizerManager::new(),
-            is_lowercaser: Arc::new(RwLock::new(HashMap::new())),
+            settings: Arc::new(RwLock::new(HashMap::new())),
         };
 
         // in practice these will almost always be overridden in
@@ -65,12 +72,49 @@ impl TokenizerManager {
 
     /// Registers a new tokenizer associated with a given name.
     pub fn register<T>(&self, tokenizer_name: &str, tokenizer: T, does_lowercasing: bool)
-    where TextAnalyzer: From<T> {
+    where
+        TextAnalyzer: From<T>,
+    {
+        self.register_analyzer(
+            tokenizer_name,
+            TextAnalyzer::from(tokenizer),
+            does_lowercasing,
+            None,
+            None,
+        );
+    }
+
+    /// Register the indexing analyzer and how to read its token graph at query time.
+    pub fn register_analyzer(
+        &self,
+        tokenizer_name: &str,
+        tokenizer: TextAnalyzer,
+        does_lowercasing: bool,
+        word_delimiter: Option<WordDelimiterGraphFilter>,
+        prefix_analyzer: Option<TextAnalyzer>,
+    ) {
         self.inner.register(tokenizer_name, tokenizer);
-        self.is_lowercaser
-            .write()
+        self.settings.write().unwrap().insert(
+            tokenizer_name.to_string(),
+            TokenizerSettings {
+                does_lowercasing,
+                word_delimiter,
+                prefix_analyzer,
+            },
+        );
+    }
+
+    pub(crate) fn word_delimiter(&self, name: &str) -> Option<WordDelimiterGraphFilter> {
+        self.settings.read().unwrap().get(name)?.word_delimiter
+    }
+
+    pub(crate) fn prefix_analyzer(&self, name: &str) -> Option<TextAnalyzer> {
+        self.settings
+            .read()
             .unwrap()
-            .insert(tokenizer_name.to_string(), does_lowercasing);
+            .get(name)?
+            .prefix_analyzer
+            .clone()
     }
 
     /// Accessing a tokenizer given its name.
@@ -92,11 +136,11 @@ impl TokenizerManager {
     /// Returns whether the given tokenizer lowercases its output.
     /// Returns `None` if the tokenizer is not registered.
     pub fn tokenizer_does_lowercasing(&self, tokenizer_name: &str) -> Option<bool> {
-        self.is_lowercaser
+        self.settings
             .read()
             .unwrap()
             .get(tokenizer_name)
-            .copied()
+            .map(|settings| settings.does_lowercasing)
     }
 
     /// Get the inner TokenizerManager

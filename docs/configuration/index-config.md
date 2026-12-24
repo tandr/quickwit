@@ -168,6 +168,81 @@ fast:
 | `chinese_compatible` |  Chop between each CJK character in addition to what `default` does. Should be used with `record: position` to be able to properly search |
 | `lowercase`   | Applies a lowercase transformation on the text. It does not tokenize the text. |
 
+##### Word delimiter graph filters
+
+Use a regex tokenizer to keep punctuation and letter case until the filter sees them.
+Put `lower_caser` after the graph filter for case-insensitive search. Only
+`remove_long` can precede the graph filter. If used, it must run before splitting.
+
+```yaml
+doc_mapping:
+  tokenizers:
+    - name: parts
+      type: regex
+      pattern: '\S+'
+      filters: [word_delimiter_graph, lower_caser]
+  field_mappings:
+    - name: identifier
+      type: text
+      tokenizer: parts
+      record: position
+```
+
+Use the object form to configure the graph filter. The following example yields
+`this`, `t0tal`, `tal` and `mess` for `ThIs Is T0TaL MeSs`.
+
+```yaml
+filters:
+  - type: word_delimiter_graph
+    min_length: 3
+    preserve_original: true
+    split_on_case_change: true
+    split_on_numerics: true
+    catenate_alpha: true
+    catenate_alphanumeric: false
+    email_aliases: true
+  - lower_caser
+```
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `min_length` | `0` | Discard terms shorter than this many Unicode characters, including originals and aliases. Gaps remain in the positions. |
+| `preserve_original` | `true` | Add the whole regex match. A component, joined run or alias can still produce the same term when disabled. |
+| `split_on_case_change` | `true` | Split camel case and acronym boundaries. |
+| `split_on_numerics` | `true` | Split transitions between letters and numbers. |
+| `catenate_alpha` | `true` | Add each uninterrupted run of alphabetic parts. |
+| `catenate_alphanumeric` | `false` | Also join adjacent parts across number boundaries. Punctuation still breaks runs. |
+| `email_aliases` | `false` | Add the address aliases described below. |
+
+The string `word_delimiter_graph` uses all defaults. The string
+`word_delimiter_graph_email` enables only the additional `email_aliases` option.
+With the default settings, each regex match keeps its original text and gains searchable parts. The filter
+splits at punctuation, letter and number transitions, camel case and acronym
+boundaries. Adjacent alphabetic parts separated only by case also form a single
+term. For example, `MariaHesus42xmas` yields `mariahesus42xmas`, `mariahesus`,
+`maria`, `hesus`, `42` and `xmas`. Numbers and punctuation prevent joining.
+A leading or trailing NUL marks an artificial chunk boundary and keeps the token
+intact without parts or aliases when originals are preserved. Use `(?s).+` instead of `\S+` to preserve an entire value including whitespace.
+
+For address aliases, replace `word_delimiter_graph` with `word_delimiter_graph_email`
+on any field. A token with one `@`, no whitespace and alphanumeric content on
+both sides gains its local part and its domain with and without `@`. Gmail and
+Googlemail also gain a dot-free mailbox and its address at `gmail.com`.
+For instance, `a.b+news.tag@googlemail.com` also indexes `ab+news.tag`,
+`ab+news.tag@gmail.com`, `gmail.com` and `@gmail.com`. Unquoted Gmail and
+Googlemail address searches use that shared address. Quote the original address
+to search its literal spelling. A literal can also match an indexed alias.
+
+Full-text queries follow the original regex matches when preserved. Otherwise
+they follow the first available edge at each position, preferring aliases and
+joined runs before components. Phrase prefixes allow the final prefix to be
+shorter than `min_length` so it can still match a longer indexed term.
+With `\S+`, `"maria hesus 42"` matches consecutive parts and `"mariahesus42"*`
+matches a single prefix. The whole-value pattern treats a phrase as one literal.
+Tantivy stores only start positions. When a term spans several positions,
+a phrase using different case boundaries can miss a match or match overlapping
+parts. Use the individual components in positional queries to avoid this ambiguity.
+
 ##### Description of available normalizers
 
 | Normalizer     | Description   |

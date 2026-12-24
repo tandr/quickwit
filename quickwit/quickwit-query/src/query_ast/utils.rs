@@ -168,6 +168,7 @@ fn compute_query_with_field(
                 value,
                 text_field_indexing,
                 tokenizer_manager,
+                false,
             )?;
             full_text_params.make_query(terms, text_field_indexing.index_option())
         }
@@ -219,6 +220,7 @@ fn compute_tantivy_ast_query_for_json(
         text,
         json_options,
         tokenizer_manager,
+        false,
     )?;
     let index_record_option = json_options
         .get_text_indexing_options()

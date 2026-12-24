@@ -235,7 +235,13 @@ impl TryFrom<DocMapperBuilder> for DocMapper {
                 .filters
                 .iter()
                 .any(|filter| matches!(filter, crate::TokenFilterType::LowerCaser));
-            tokenizer_manager.register(&tokenizer_config_entry.name, tokenizer, does_lowercasing);
+            tokenizer_manager.register_analyzer(
+                &tokenizer_config_entry.name,
+                tokenizer,
+                does_lowercasing,
+                tokenizer_config_entry.config.word_delimiter(),
+                tokenizer_config_entry.config.prefix_analyzer()?,
+            );
             custom_tokenizer_names.insert(&tokenizer_config_entry.name);
         }
         validate_fields_tokenizers(&schema, &tokenizer_manager)?;
