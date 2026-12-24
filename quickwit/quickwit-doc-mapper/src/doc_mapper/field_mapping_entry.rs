@@ -30,6 +30,7 @@ use tantivy::schema::{
 
 use super::FieldMappingType;
 use super::date_time_type::QuickwitDateTimeOptions;
+use super::printf_format::PrintfFormat;
 use crate::doc_mapper::field_mapping_type::QuickwitFieldType;
 use crate::{Cardinality, QW_RESERVED_FIELD_NAMES};
 
@@ -96,6 +97,7 @@ pub struct QuickwitNumericOptions {
     #[serde(default = "true_fn")]
     pub coerce: bool,
     #[serde(default)]
+    #[schema(value_type = String)]
     pub output_format: NumericOutputFormat,
 }
 
@@ -233,12 +235,44 @@ impl BinaryFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Default, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum NumericOutputFormat {
     #[default]
     Number,
     String,
+    Printf(Box<PrintfFormat>),
+}
+
+impl TryFrom<String> for NumericOutputFormat {
+    type Error = anyhow::Error;
+
+    fn try_from(format: String) -> anyhow::Result<Self> {
+        match format.as_str() {
+            "number" => Ok(Self::Number),
+            "string" => Ok(Self::String),
+            _ => Ok(Self::Printf(Box::new(PrintfFormat::try_from(format)?))),
+        }
+    }
+}
+
+impl From<NumericOutputFormat> for String {
+    fn from(format: NumericOutputFormat) -> Self {
+        match format {
+            NumericOutputFormat::Number => "number".to_owned(),
+            NumericOutputFormat::String => "string".to_owned(),
+            NumericOutputFormat::Printf(format) => (*format).into(),
+        }
+    }
+}
+
+impl NumericOutputFormat {
+    pub(super) fn validate_for(&self, field_type: Type) -> anyhow::Result<()> {
+        if let Self::Printf(format) = self {
+            format.validate_for(field_type)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
@@ -459,6 +493,9 @@ pub struct QuickwitTextOptions {
     pub stored: bool,
     #[serde(default)]
     pub fast: FastFieldOptions,
+    #[schema(value_type = Option<String>)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<Box<PrintfFormat>>,
 }
 
 /// Fast field options of text fields and JSON fields.
@@ -573,7 +610,9 @@ impl From<FastFieldOptions> for FastFieldOptionsForSerialization {
 fn deserialize_json_fast_field_options<'de, D>(
     deserializer: D,
 ) -> Result<FastFieldOptions, D::Error>
-where D: serde::Deserializer<'de> {
+where
+    D: serde::Deserializer<'de>,
+{
     let fast_field_options = FastFieldOptions::deserialize(deserializer)?;
     if fast_field_options.is_plain_codec() {
         return Err(serde::de::Error::custom(
@@ -590,6 +629,7 @@ impl Default for QuickwitTextOptions {
             indexing_options: Some(TextIndexingOptions::default()),
             stored: true,
             fast: FastFieldOptions::default(),
+            output_format: None,
         }
     }
 }

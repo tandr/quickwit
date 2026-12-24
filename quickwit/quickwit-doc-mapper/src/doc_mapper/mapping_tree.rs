@@ -24,7 +24,7 @@ use serde_json_borrow::{Map as BorrowedJsonMap, Value as BorrowedJsonValue};
 use tantivy::TantivyDocument as Document;
 use tantivy::schema::{
     BytesOptions, DateOptions, Field, IntoIpv6Addr, IpAddrOptions, JsonObjectOptions,
-    NumericOptions, OwnedValue as TantivyValue, SchemaBuilder, TextOptions,
+    NumericOptions, OwnedValue as TantivyValue, SchemaBuilder, TextOptions, Type,
 };
 
 use super::date_time_type::QuickwitDateTimeOptions;
@@ -1281,6 +1281,11 @@ fn build_mapping_from_field_type<'a>(
     let field_name = field_name_for_field_path(field_path);
     match field_mapping_type {
         FieldMappingType::Text(options, cardinality) => {
+            if let Some(output_format) = &options.output_format {
+                output_format
+                    .validate_for(Type::Str)
+                    .map_err(|err| anyhow::anyhow!("field `{field_name}`: {err}"))?;
+            }
             let text_options: TextOptions = options.clone().into();
             let field = schema_builder.add_text_field(&field_name, text_options);
             let mapping_leaf = MappingLeaf {
@@ -1292,6 +1297,10 @@ fn build_mapping_from_field_type<'a>(
             Ok((MappingTree::Leaf(mapping_leaf), Vec::new()))
         }
         FieldMappingType::I64(options, cardinality) => {
+            options
+                .output_format
+                .validate_for(Type::I64)
+                .map_err(|err| anyhow::anyhow!("field `{field_name}`: {err}"))?;
             let numeric_options = get_numeric_options_for_numeric_field(options);
             let field = schema_builder.add_i64_field(&field_name, numeric_options);
             let mapping_leaf = MappingLeaf {
@@ -1303,6 +1312,10 @@ fn build_mapping_from_field_type<'a>(
             Ok((MappingTree::Leaf(mapping_leaf), Vec::new()))
         }
         FieldMappingType::U64(options, cardinality) => {
+            options
+                .output_format
+                .validate_for(Type::U64)
+                .map_err(|err| anyhow::anyhow!("field `{field_name}`: {err}"))?;
             let numeric_options = get_numeric_options_for_numeric_field(options);
             let field = schema_builder.add_u64_field(&field_name, numeric_options);
             let mapping_leaf = MappingLeaf {
@@ -1324,6 +1337,10 @@ fn build_mapping_from_field_type<'a>(
             Ok((MappingTree::Leaf(mapping_leaf), Vec::new()))
         }
         FieldMappingType::F64(options, cardinality) => {
+            options
+                .output_format
+                .validate_for(Type::F64)
+                .map_err(|err| anyhow::anyhow!("field `{field_name}`: {err}"))?;
             let numeric_options = get_numeric_options_for_numeric_field(options);
             let field = schema_builder.add_f64_field(&field_name, numeric_options);
             let mapping_leaf = MappingLeaf {

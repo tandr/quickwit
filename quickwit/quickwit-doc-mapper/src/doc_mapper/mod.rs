@@ -19,6 +19,7 @@ mod field_mapping_entry;
 mod field_mapping_type;
 mod field_presence;
 mod mapping_tree;
+mod printf_format;
 mod tantivy_val_to_json;
 mod tokenizer_entry;
 

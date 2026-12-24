@@ -20,32 +20,37 @@ use super::field_mapping_entry::{NumericOutputFormat, QuickwitNumericOptions};
 use super::mapping_tree::LeafType;
 
 pub(crate) trait NumToJson {
-    fn to_json(&self, output_format: NumericOutputFormat) -> Option<JsonValue>;
+    fn to_json(&self, output_format: &NumericOutputFormat) -> Option<JsonValue>;
 }
 
 impl NumToJson for u64 {
-    fn to_json(&self, output_format: NumericOutputFormat) -> Option<JsonValue> {
+    fn to_json(&self, output_format: &NumericOutputFormat) -> Option<JsonValue> {
         let json_value = match output_format {
             NumericOutputFormat::String => JsonValue::String(self.to_string()),
             NumericOutputFormat::Number => JsonValue::Number(serde_json::Number::from(*self)),
+            NumericOutputFormat::Printf(format) => JsonValue::String(format.integer(*self, *self)),
         };
         Some(json_value)
     }
 }
 
 impl NumToJson for i64 {
-    fn to_json(&self, output_format: NumericOutputFormat) -> Option<JsonValue> {
+    fn to_json(&self, output_format: &NumericOutputFormat) -> Option<JsonValue> {
         let json_value = match output_format {
             NumericOutputFormat::String => JsonValue::String(self.to_string()),
             NumericOutputFormat::Number => JsonValue::Number(serde_json::Number::from(*self)),
+            NumericOutputFormat::Printf(format) => {
+                JsonValue::String(format.integer(*self, *self as u64))
+            }
         };
         Some(json_value)
     }
 }
 impl NumToJson for f64 {
-    fn to_json(&self, output_format: NumericOutputFormat) -> Option<JsonValue> {
+    fn to_json(&self, output_format: &NumericOutputFormat) -> Option<JsonValue> {
         match output_format {
             NumericOutputFormat::String => Some(JsonValue::String(self.to_string())),
+            NumericOutputFormat::Printf(format) => Some(JsonValue::String(format.float(*self))),
             NumericOutputFormat::Number => {
                 serde_json::Number::from_f64(*self).map(JsonValue::Number)
             }
@@ -128,7 +133,7 @@ fn value_to_float(
         TantivyValue::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         _ => None,
     }
-    .and_then(|f64_val| f64_val.to_json(numeric_options.output_format))
+    .and_then(|f64_val| f64_val.to_json(&numeric_options.output_format))
     .ok_or(value)
 }
 
@@ -150,7 +155,7 @@ fn value_to_u64(
         TantivyValue::Bool(b) => Some(*b as u64),
         _ => None,
     }
-    .and_then(|u64_val| u64_val.to_json(numeric_options.output_format))
+    .and_then(|u64_val| u64_val.to_json(&numeric_options.output_format))
     .ok_or(value)
 }
 
@@ -172,7 +177,7 @@ fn value_to_i64(
         TantivyValue::Bool(b) => Some(*b as i64),
         _ => None,
     }
-    .and_then(|u64_val| u64_val.to_json(numeric_options.output_format))
+    .and_then(|u64_val| u64_val.to_json(&numeric_options.output_format))
     .ok_or(value)
 }
 
@@ -238,7 +243,12 @@ pub fn formatted_tantivy_value_to_json(
     leaf_type: &LeafType,
 ) -> Option<JsonValue> {
     let res = match leaf_type {
-        LeafType::Text(_) => value_to_string(value),
+        LeafType::Text(options) => {
+            value_to_string(value).map(|json_value| match (&options.output_format, json_value) {
+                (Some(format), JsonValue::String(value)) => JsonValue::String(format.text(&value)),
+                (_, json_value) => json_value,
+            })
+        }
         LeafType::Bool(_) => value_to_bool(value),
         LeafType::IpAddr(_) => value_to_ip(value),
         LeafType::F64(numeric_options) => value_to_float(value, numeric_options),

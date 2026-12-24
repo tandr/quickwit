@@ -135,6 +135,7 @@ fast:
 | `tokenizer` | Name of the `Tokenizer`. ([See tokenizers](#description-of-available-tokenizers)) for a list of available tokenizers.  | `default` |
 | `record`    | Describes the amount of information indexed, choices between `basic`, `freq` and `position` | `basic` |
 | `fieldnorms` | Whether to store fieldnorms for the field. Fieldnorms are required to calculate the BM25 Score of the document. | `false` |
+| `output_format` | Optional [printf-style format](#printf-style-output-formats) for text returned in search results. | unchanged text |
 | `fast`     | Whether value is stored in a fast field. The fast field will contain the term ids and the dictionary. The default behaviour for `true` is to store the original text unchanged. The normalizers on the fast field is separately configured. It can be configured via `normalizer: lowercase`. ([See normalizers](#description-of-available-normalizers)) for a list of available normalizers. The codec of the fast field can be configured via `codec: plain` ([See fast field codecs](#description-of-available-fast-field-codecs)). | `false` |
 
 ##### Description of available fast field codecs
@@ -213,7 +214,23 @@ fast: true
 | `indexed`       | Whether the field values are indexed. | `true` |
 | `fast`          | Whether the field values are stored in a fast field. | `false` |
 | `coerce`        | Whether to convert numbers passed as strings to integers or floats. | `true` |
-| `output_format` | JSON type used to return numbers in search results. Possible values are `number` or `string`. | `number` |
+| `output_format` | Return numbers in search results as JSON numbers (`number`), strings (`string`), or strings with a [printf-style format](#printf-style-output-formats). | `number` |
+
+##### Printf-style output formats
+
+Set `output_format` to a pattern such as `"V:%08x GG"` to return `42` as `"V:0000002a GG"`.
+Each pattern contains one conversion and optional prefix and suffix text. Use `%%` for a literal percent sign.
+The format applies to each value in a search hit, including individual array elements. Indexing and query values keep their original types.
+
+| Field type | Conversions | Example |
+| ---------- | ----------- | ------- |
+| `i64`, `u64` | `%d` for decimal, `%x` or `%X` for hexadecimal. `u64` also accepts `%u`. Negative hexadecimal values use their 64-bit two's complement bits. | `"V:%08x GG"` |
+| `f64` | `%f` for fixed-point output, with six decimal digits by default. Precision overrides the number of digits after the decimal point. | `"%.2f"` |
+| `text` | `%s` for text. Precision limits the number of Unicode scalar values written. | `"%12.8s"` |
+
+A width sets the minimum field length and pads on the left with spaces. Numeric conversions accept a leading `0` flag for zero padding.
+Text width counts Unicode scalar values. Patterns are limited to 1024 UTF-8 bytes, and width and precision are each limited to 1024.
+Quickwit rejects unsupported flags, dynamic width or precision, integer precision, and mismatched conversions when building the mapping.
 
 #### `datetime` type
 
